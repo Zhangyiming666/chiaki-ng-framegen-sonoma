@@ -1,3 +1,4 @@
 patches/*.patch -whitespace
 patches/stage2/*.patch -whitespace
 patches/stage3/*.patch -whitespace
+patches/throughput/*.patch -whitespace

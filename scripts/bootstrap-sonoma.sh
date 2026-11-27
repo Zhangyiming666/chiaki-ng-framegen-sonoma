@@ -43,9 +43,10 @@ clone_pin() {
 clone_pin https://github.com/chiaki-ng/chiaki-ng.git upstream e57c8ed86332a2802991ac25ab2e2bf10a6312c3
 clone_pin https://github.com/SalihKocaturk/chiaki-ng-60fps.git framegen-fork 153bdce58fb35e1c109bd8f8748e7a02ef077f25
 if [[ "$(git -C framegen-fork rev-parse HEAD)" == 153bdce58fb35e1c109bd8f8748e7a02ef077f25 ]]; then
-    git -C framegen-fork switch -c sonoma-hdr-fourx
+    git -C framegen-fork switch -c sonoma-120-throughput
     git -C framegen-fork -c user.name="Chiaki Sonoma Development" \
-        -c user.email="chiaki-sonoma@localhost" am "$root"/patches/*.patch "$root"/patches/stage2/*.patch "$root"/patches/stage3/*.patch
+        -c user.email="chiaki-sonoma@localhost" am "$root"/patches/*.patch "$root"/patches/stage2/*.patch \
+        "$root"/patches/stage3/*.patch "$root"/patches/throughput/*.patch
 fi
 clone_pin https://github.com/haasn/libplacebo.git dependencies/libplacebo 275f7dea27924cdd34ab2e6c20e448b6bc4fab65
 

@@ -15,6 +15,14 @@ static_assert(!realIsDue(113000, due, 1000, false));
 static_assert(realIsDue(113000, due, 1000, true));
 static_assert(realIsDue(115666, due, 1000, false));
 static_assert(!canStart(120000, due, defaultComputeBudget));
+static_assert(enforceCutoff(60, true));
+static_assert(!enforceCutoff(60, false));
+static_assert(!enforceCutoff(120, true));
+static_assert(!enforceCutoff(120, false));
+static_assert(finishPhases(120, 1, 3));
+static_assert(finishPhases(120, 2, 3));
+static_assert(!finishPhases(120, 3, 3));
+static_assert(!finishPhases(60, 0, 1));
 
 #include "framegensourcerate.h"
 static_assert(FrameGenSourceRate::generated(30, 60, true) == 1);

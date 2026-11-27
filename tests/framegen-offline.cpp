@@ -236,28 +236,34 @@ static void exercise(VulkanContext &ctx, int w, int h, int quality, int outputs 
     if (w == 1920 && h == 1080 && quality == 2 && outputs == 1) {
         using Clock = std::chrono::steady_clock;
         constexpr unsigned samples = 120;
-        fg->reset();
-        fg->interpolate(nullptr, &a.frame);
-        pl_gpu_finish(gpu);
-        std::vector<double> ready;
-        unsigned missed_slot = 0;
-        const auto epoch = Clock::now();
-        for (unsigned i = 0; i < samples; ++i) {
-            const auto due = epoch + std::chrono::nanoseconds(i * 1000000000ULL / 60);
-            std::this_thread::sleep_until(due);
-            const auto *prev = i % 2 == 0 ? &a.frame : &b.frame;
-            const auto *next = i % 2 == 0 ? &b.frame : &a.frame;
-            check(fg->interpolate(prev, next), "60 FPS source pair did not interpolate");
+        for (bool throughput : {false, true}) {
+            fg->reset();
+            fg->interpolate(nullptr, &a.frame);
+            check(fg->interpolate(&a.frame, &b.frame, 1, throughput), "60 FPS midpoint warmup failed");
+            const auto warmed = sampleLuma(gpu, fg->midFrame()->planes[0].texture);
+            check(error(warmed, expected, w, h) < 0.75 * std::min(blend_error, std::min(a_error, b_error)),
+                  "60 FPS midpoint did not improve on source frames and blind blending");
             pl_gpu_finish(gpu);
-            const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - due).count();
-            ready.push_back(ms);
-            if (ms > 1000.0 / 120)
-                ++missed_slot;
+            std::vector<double> ready;
+            unsigned missed_slot = 0;
+            const auto epoch = Clock::now();
+            for (unsigned i = 0; i < samples; ++i) {
+                const auto due = epoch + std::chrono::nanoseconds(i * 1000000000ULL / 60);
+                std::this_thread::sleep_until(due);
+                const auto *prev = i % 2 == 0 ? &b.frame : &a.frame;
+                const auto *next = i % 2 == 0 ? &a.frame : &b.frame;
+                check(fg->interpolate(prev, next, 1, throughput), "60 FPS source pair did not interpolate");
+                pl_gpu_finish(gpu);
+                const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - due).count();
+                ready.push_back(ms);
+                if (ms > 1000.0 / 120)
+                    ++missed_slot;
+            }
+            std::sort(ready.begin(), ready.end());
+            std::cout << "1080p SDR 60->120 GPU readiness throughput=" << throughput << " trials=" << samples
+                      << " p50_ms=" << ready[59] << " p95_ms=" << ready[113]
+                      << " p99_ms=" << ready[118] << " over_8.33ms=" << missed_slot << '\n';
         }
-        std::sort(ready.begin(), ready.end());
-        std::cout << "1080p SDR 60->120 GPU readiness trials=" << samples
-                  << " p50_ms=" << ready[59] << " p95_ms=" << ready[113]
-                  << " p99_ms=" << ready[118] << " over_8.33ms=" << missed_slot << '\n';
     }
 
 }
@@ -316,7 +322,7 @@ static void exerciseHdr(VulkanContext &ctx, bool full, int outputs)
     std::unique_ptr<FrameInterpolator> fg(FrameInterpolator::create(ctx.log, ctx.vk, 2));
     check(bool(fg), "HDR interpolator failed to initialize");
     check(!fg->interpolate(nullptr, &a.frame), "HDR frame generated without history");
-    check(fg->interpolate(&a.frame, &b.frame, outputs) && fg->generatedCount() == outputs,
+    check(fg->interpolate(&a.frame, &b.frame, outputs, outputs == 1) && fg->generatedCount() == outputs,
           "HDR synthesis did not provide the requested phases");
     double maxError = 0;
     for (int i = 0; i < outputs; ++i) {
@@ -343,7 +349,7 @@ static void exerciseHdr(VulkanContext &ctx, bool full, int outputs)
     for (unsigned i = 0; i < pairs; ++i) {
         const auto *prev = i % 2 == 0 ? &b.frame : &a.frame;
         const auto *next = i % 2 == 0 ? &a.frame : &b.frame;
-        check(fg->interpolate(prev, next, outputs), "HDR batch interpolation failed");
+        check(fg->interpolate(prev, next, outputs, outputs == 1), "HDR batch interpolation failed");
         if (i % 3 == 2)
             pl_gpu_finish(gpu);
     }

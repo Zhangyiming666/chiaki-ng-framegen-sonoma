@@ -1,5 +1,7 @@
 # HDR10 与自适应 120 FPS 候选版
 
+新版见 [120 FPS 吞吐量版](#120-fps-吞吐量版)。
+
 App / DMG 位于 `releases/hdr120/dist`，配置域为 `local.chiaki.sonoma-framegen-hdr120`。P2 和 P2.5 安装包与配置保留。基于 `sonoma-p25-tested` 开发，源码在 `sonoma-hdr-fourx`。沿用 macOS 14.3.1 ARM64 工具链和固定依赖。
 
 ## 模式
@@ -52,3 +54,15 @@ releases/hdr120/dist/Chiaki-ng-FrameGen-Sonoma.app/Contents/MacOS/Chiaki-ng-Fram
 ```
 
 `new_image_submit_fps` 统计新画面的客户端提交调用。`deadline_skips`、`duplicates`、`fourx_fallbacks` 和 `native60_fallbacks` 分别记录截止时间跳过、重复输入、4× 退档和原生 60 回退。解码帧交付到呈现调用的计时不包括屏幕扫描、控制器或 PS5 计算。
+
+## 120 FPS 吞吐量版
+
+独立 App 和 DMG 位于 `releases/hdr120-throughput/dist`。源码提交 `2d4bb1b7`，沿用 HDR120 的配对与偏好设置，与 P2.5 使用独立配置域。旧 App 和 DMG 已保留。当前分支的打包脚本默认输出到吞吐量版目录。
+
+旧版 GT7 实机日志在有效输入约 60 FPS、目标 120 时，10 秒内因截止时间丢弃了 548 个中间帧，另有 45 个帧对处于原生 60 回退期。新画面提交速率约 60.4 FPS。新版取消 120 档的计算和提交截止时间、连续超期退档与基于 Qt 刷新率的降档。VSync 开启时用有界 Vulkan FIFO 逐帧呈现，已准备呈现的相位由 FIFO 定速，撤销相位之间的软件定时等待。VSync 关闭时用软件间隔控制提交。队列保留一组待呈现相位及最多一帧新输入，输入过快时替换尚未处理的旧输入。源时间戳断裂与渲染失败继续使用真实帧回退。
+
+1080p 60→120 的 Fast 模式减少每像素运动候选，保留静态内容保护。关闭可选质量采样时省去一轮未用于合成的全局归约。中间帧按自身相位独立合成。此分支沿用原 HDR 线性光合成和色彩空间协商。
+
+Sonoma 14.3.1 ARM64 上通过编译、CTest、QML 缓存编译、截止时间策略测试、MoltenVK 时相及 HDR PQ 读回、App 签名和 DMG 校验。重复跑无窗口 1080p SDR 测试时，60→120 Fast 逐对同步 GPU 就绪时间 P50/P95/P99 为 11.00/13.00/15.17 ms，普通 Fast 为 11.24/14.24/14.90 ms。吞吐量路径在该次测试中 115/120 对超过 8.33 ms。有限范围 HDR10 单中间帧批处理平均墙钟 5.35 ms/对。逐对同步与批处理都没有窗口、解码和显示输出，尚需 PS5 实机验证 120 提交、帧时间及 HDR 观感。日志见 `build/throughput-offline-repeat.log`。
+
+实机验证使用内建屏 ProMotion、VSync、Vulkan、Direct Mapping、Fast、0 ms。GT7 选 60 FPS 串流，使用持续移动的赛道场景观察 `input`、`unique`、`generated` 和 `present`。120 FPS 下约 60 唯一输入帧应配合约 60 生成帧，约 30 唯一输入帧应配合约 90 生成帧。叠层统计的是新画面提交，物理显示输出需要实机验证。HDR 用同一暗部场景比较 Off、60、120，并记录叠层色彩状态。系统查询到内建屏 120 Hz、潜在 EDR 16，外接屏当前 100 Hz、潜在 EDR 1。

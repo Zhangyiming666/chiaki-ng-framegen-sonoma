@@ -1,0 +1,485 @@
+From 2d4bb1b785817fdad616d0893e901f6735967c75 Mon Sep 17 00:00:00 2001
+From: Chiaki Sonoma Development <chiaki-sonoma@localhost>
+Date: Sat, 28 Nov 2026 01:49:02 +0800
+Subject: [PATCH] Prioritize 120 FPS frame generation throughput on Sonoma
+
+---
+ gui/include/framegendeadline.h  |  12 ++++
+ gui/include/frameinterpolator.h |   6 +-
+ gui/include/qmlmainwindow.h     |   6 +-
+ gui/src/frameinterpolator.cpp   |  40 ++++++------
+ gui/src/qml/SettingsDialog.qml  |   2 +-
+ gui/src/qmlmainwindow.cpp       | 108 +++++++++++---------------------
+ 6 files changed, 72 insertions(+), 102 deletions(-)
+
+diff --git a/gui/include/framegendeadline.h b/gui/include/framegendeadline.h
+index 0ba3a4c0..fd4a6c6a 100644
+--- a/gui/include/framegendeadline.h
++++ b/gui/include/framegendeadline.h
+@@ -25,6 +25,18 @@ constexpr bool canSubmit(Micros now, Micros due)
+     return due - now >= renderReserve;
+ }
+ 
++constexpr bool enforceCutoff(int targetFps, bool lowLatency)
++{
++    return targetFps != 120 && lowLatency;
++}
++
++// Keep every remaining phase in throughput mode. The caller presents at
++// most one phase per render and retains only the latest incoming source.
++constexpr bool finishPhases(int targetFps, int nextIndex, int outputs)
++{
++    return targetFps == 120 && nextIndex < outputs;
++}
++
+ constexpr bool realIsDue(Micros now, Micros due, Micros slack, bool newerReady)
+ {
+     return newerReady || now + slack >= due;
+diff --git a/gui/include/frameinterpolator.h b/gui/include/frameinterpolator.h
+index ef92c941..e3fc4481 100644
+--- a/gui/include/frameinterpolator.h
++++ b/gui/include/frameinterpolator.h
+@@ -38,7 +38,7 @@ public:
+     // (mapped) by the caller and must stay mapped while midFrame() is in use
+     // and until the next call. Returns true if a mid frame between `a` and `b`
+     // was produced (see midFrame()).
+-    bool interpolate(const struct pl_frame *a, const struct pl_frame *b, int count = 1);
++    bool interpolate(const struct pl_frame *a, const struct pl_frame *b, int count = 1, bool throughput = false);
+     static bool supportsHdr(const struct pl_frame &frame);
+     int generatedCount() const { return generated_count; }
+ 
+@@ -89,8 +89,8 @@ private:
+     void destroyResources();
+     bool runLuma(const struct pl_frame *frame, int slot);
+     bool runOpticalFlow(int cur_slot);
+-    bool runInterpolation(const struct pl_frame *a, const struct pl_frame *b, int count);
+-    bool synthesize(const struct pl_frame *a, const struct pl_frame *b, int output, float phase);
++    bool runInterpolation(const struct pl_frame *a, const struct pl_frame *b, int count, bool throughput);
++    bool synthesize(const struct pl_frame *a, const struct pl_frame *b, int output, float phase, bool throughput = false);
+     bool ensureOutput(const struct pl_frame *frame, int output);
+     void pollTimers();
+     void pollQuality();
+diff --git a/gui/include/qmlmainwindow.h b/gui/include/qmlmainwindow.h
+index f968b88b..4eae39fc 100644
+--- a/gui/include/qmlmainwindow.h
++++ b/gui/include/qmlmainwindow.h
+@@ -345,10 +345,6 @@ private:
+     AVFrame *fg_previous_input = nullptr;
+     int fg_output_index = 0;
+     int fg_outputs = 0;
+-    int fg_fourx_cooldown = 0;
+-    int fg_native60_cooldown = 0;
+-    int fg_native60_overruns = 0;
+-    quint64 fg_native60_fallbacks = 0;
+     qint64 fg_output_step_us = 0;
+     quint64 fg_duplicates = 0;
+     quint64 fg_input_count = 0;
+@@ -407,7 +403,7 @@ private:
+     quint64 meas_presents = 0;      // all presents in the window (new image or not)
+     quint64 fg_presents_skipped = 0; // renders without a new image not presented (VSync)
+     std::vector<float> meas_lat_ms, meas_gap_ms;
+-    bool fgProcessDue(qint64 now_us, bool displayFourX); // true when the displayed image changed
++    bool fgProcessDue(qint64 now_us); // true when the displayed image changed
+     void fgLogStats(qint64 now_us);
+     void scheduleFrameGenTick(qint64 due_us); // any thread
+     uint64_t ts_start = 0;
+diff --git a/gui/src/frameinterpolator.cpp b/gui/src/frameinterpolator.cpp
+index 2be0e816..6ae631a0 100644
+--- a/gui/src/frameinterpolator.cpp
++++ b/gui/src/frameinterpolator.cpp
+@@ -415,10 +415,16 @@ vec4 pick_motion(vec2 x, vec2 inv)
+     // The smooth (bilinear) motion wins unless a single block's motion is
+     // clearly better; hard switches between blocks cause staircase edges.
+     best_e -= 0.015;
++#if FG_THROUGHPUT
++    vec4 nearest = fr.y < 0.5 ? (fr.x < 0.5 ? m00 : m10) : (fr.x < 0.5 ? m01 : m11);
++    pe = pixel_err(x, nearest.xy, inv); e = pe + 0.5 * nearest.z;
++    if (e < best_e) { best_pe = pe; best = nearest.xy; }
++#else
+     pe = pixel_err(x, m00.xy, inv); e = pe + (1.0 - phase) * m00.z; if (e < best_e) { best_e = e; best_pe = pe; best = m00.xy; }
+     pe = pixel_err(x, m10.xy, inv); e = pe + (1.0 - phase) * m10.z; if (e < best_e) { best_e = e; best_pe = pe; best = m10.xy; }
+     pe = pixel_err(x, m01.xy, inv); e = pe + (1.0 - phase) * m01.z; if (e < best_e) { best_e = e; best_pe = pe; best = m01.xy; }
+     pe = pixel_err(x, m11.xy, inv); e = pe + (1.0 - phase) * m11.z; if (e < best_e) { best_e = e; best_pe = pe; best = m11.xy; }
++#endif
+     // Static content (HUD, minimap) must not be dragged along with the scene.
+     pe = pixel_err(x, vec2(0.0), inv);
+     if (pe < 0.004 && best_pe > 0.04)
+@@ -426,14 +432,6 @@ vec4 pick_motion(vec2 x, vec2 inv)
+     return vec4(best, best_pe, mb.w);
+ }
+ 
+-// How much of the unwarped B frame to show instead of the interpolation.
+-float fallback_weight(vec4 me)
+-{
+-    // Disabled: whole-frame fallback fired exactly during fast camera turns and
+-    // turned them into 30 fps judder (user test 2026-11-20). Kept for tuning.
+-    return 0.0 * texelFetch(frame_stats, ivec2(0), 0).x;
+-}
+-
+ )";
+ 
+ const char *kMidYBody = R"(
+@@ -446,9 +444,8 @@ const char *kMidYBody = R"(
+     vec2 m = me.xy;
+     float a = textureLod(src_a_y, (x - phase * m) * inv, 0.0).r;
+     float b = textureLod(src_b_y, (x + (1.0 - phase) * m) * inv, 0.0).r;
+-    float b0 = textureLod(src_b_y, x * inv, 0.0).r;
+     float v = mix(mix(a, b, phase), phase < 0.5 ? a : b, ghost_guard(me.z));
+-    imageStore(dst_y, p, vec4(mix(v, b0, fallback_weight(me))));
++    imageStore(dst_y, p, vec4(v));
+ )";
+ 
+ const char *kMidUVBody = R"(
+@@ -463,9 +460,8 @@ const char *kMidUVBody = R"(
+     vec2 m = me.xy;
+     vec2 a = textureLod(src_a_uv, (x - phase * m) * inv, 0.0).rg;
+     vec2 b = textureLod(src_b_uv, (x + (1.0 - phase) * m) * inv, 0.0).rg;
+-    vec2 b0 = textureLod(src_b_uv, x * inv, 0.0).rg;
+     vec2 v = mix(mix(a, b, phase), phase < 0.5 ? a : b, ghost_guard(me.z));
+-    imageStore(dst_uv, p, vec4(mix(v, b0, fallback_weight(me)), 0.0, 1.0));
++    imageStore(dst_uv, p, vec4(v, 0.0, 1.0));
+ )";
+ 
+ 
+@@ -1291,7 +1287,7 @@ bool FrameInterpolator::runOpticalFlow(int cur_slot)
+     return ok;
+ }
+ 
+-bool FrameInterpolator::runInterpolation(const struct pl_frame *a, const struct pl_frame *b, int count)
++bool FrameInterpolator::runInterpolation(const struct pl_frame *a, const struct pl_frame *b, int count, bool throughput)
+ {
+     const int cur = 1 - prev_slot;
+     const pl_tex la = luma[prev_slot].tex, lb = luma[cur].tex;
+@@ -1350,8 +1346,8 @@ bool FrameInterpolator::runInterpolation(const struct pl_frame *a, const struct
+             return false;
+     }
+ 
+-    // Pass 1c: frame-level reliability (fraction of inconsistent blocks)
+-    {
++    // Optional instrumentation. No production synthesis reads frame_stats.
++    if (stats_readable) {
+         pl_shader sh = pl_dispatch_begin(dp);
+         const struct pl_shader_desc descs[] = {
+             sampled("motion_raw", motion, false),
+@@ -1393,14 +1389,14 @@ bool FrameInterpolator::runInterpolation(const struct pl_frame *a, const struct
+         generated_count = 3;
+         return true;
+     }
+-    if (!synthesize(a, b, 0, 0.5f))
++    if (!synthesize(a, b, 0, 0.5f, throughput))
+         return false;
+     generated_count = 1;
+     return true;
+ }
+ 
+ bool FrameInterpolator::synthesize(const struct pl_frame *a, const struct pl_frame *b,
+-                                   int output, float phase)
++                                   int output, float phase, bool throughput)
+ {
+     const float full_a = a->repr.levels == PL_COLOR_LEVELS_FULL ? 1.0f : 0.0f;
+     const float full_b = b->repr.levels == PL_COLOR_LEVELS_FULL ? 1.0f : 0.0f;
+@@ -1414,14 +1410,14 @@ bool FrameInterpolator::synthesize(const struct pl_frame *a, const struct pl_fra
+         {pl_var_vec2("chroma_a"), chroma_a, true},
+         {pl_var_vec2("chroma_b"), chroma_b, true},
+     };
+-    const std::string hdr_header = hdr_output ? std::string(kPickHeader) + kHdrHeader : std::string();
++    const std::string shader_header = std::string(throughput ? "#define FG_THROUGHPUT 1\n" : "#define FG_THROUGHPUT 0\n")
++        + kPickHeader + (hdr_output ? kHdrHeader : "");
+     // Pass 2/3: mid frame planes
+     for (int plane = 0; plane < (hdr_output ? 1 : 2); plane++) {
+         pl_shader sh = pl_dispatch_begin(dp);
+         pl_tex dst = out_planes[output][plane];
+         struct pl_shader_desc descs[7];
+         int nd = 0;
+-        descs[nd++] = sampled("frame_stats", frame_stats, false);
+         descs[nd++] = sampled("src_a_y", a->planes[0].texture, true);
+         descs[nd++] = sampled("src_b_y", b->planes[0].texture, true);
+         descs[nd++] = sampled("motion", motion_smooth, false);
+@@ -1438,7 +1434,7 @@ bool FrameInterpolator::synthesize(const struct pl_frame *a, const struct pl_fra
+         }
+         struct pl_custom_shader cs = {};
+         cs.description = plane == 0 ? "framegen mid Y" : "framegen mid UV";
+-        cs.header = hdr_output ? hdr_header.c_str() : kPickHeader;
++        cs.header = shader_header.c_str();
+         cs.body = hdr_output ? kMidHdrBody : (plane == 0 ? kMidYBody : kMidUVBody);
+         cs.variables = variables;
+         cs.num_variables = hdr_output ? 5 : 1;
+@@ -1618,7 +1614,7 @@ FrameInterpolator::GpuStats FrameInterpolator::takeGpuStats()
+     return g;
+ }
+ 
+-bool FrameInterpolator::interpolate(const struct pl_frame *a, const struct pl_frame *b, int count)
++bool FrameInterpolator::interpolate(const struct pl_frame *a, const struct pl_frame *b, int count, bool throughput)
+ {
+     generated_count = 0;
+     pollTimers();
+@@ -1644,7 +1640,7 @@ bool FrameInterpolator::interpolate(const struct pl_frame *a, const struct pl_fr
+     bool ok = b_acq && runLuma(b, slot) && (!compute_flow || runPyramid(slot));
+     const bool luma_ok = ok;
+     if (ok && use_a)
+-        ok = a_acq && (compute_flow ? runComputeFlow(slot, count == 3) : runOpticalFlow(slot)) && runInterpolation(a, b, count);
++        ok = a_acq && (compute_flow ? runComputeFlow(slot, count == 3) : runOpticalFlow(slot)) && runInterpolation(a, b, count, throughput && quality == 2);
+     if (a_acq && am->release)
+         am->release(gpu, am);
+     if (b_acq && bm->release)
+diff --git a/gui/src/qml/SettingsDialog.qml b/gui/src/qml/SettingsDialog.qml
+index 87ff4dff..128e836c 100644
+--- a/gui/src/qml/SettingsDialog.qml
++++ b/gui/src/qml/SettingsDialog.qml
+@@ -1027,7 +1027,7 @@ DialogView {
+                         readonly property var values: [0, 60, 120]
+                         Layout.preferredWidth: 400
+                         enabled: Chiaki.settings.rendererBackend == 0 && Chiaki.settings.directFrameMapping
+-                        model: [qsTr("Off"), qsTr("60 FPS"), qsTr("120 FPS (Experimental)")]
++                        model: [qsTr("Off"), qsTr("60 FPS"), qsTr("120 FPS (Throughput)")]
+                         currentIndex: values.indexOf(Chiaki.settings.frameGenTarget)
+                         onActivated: (index) => {
+                             if (values[index] === Chiaki.settings.frameGenTarget)
+diff --git a/gui/src/qmlmainwindow.cpp b/gui/src/qmlmainwindow.cpp
+index c7cbe8c4..1bc53fba 100644
+--- a/gui/src/qmlmainwindow.cpp
++++ b/gui/src/qmlmainwindow.cpp
+@@ -6686,9 +6686,8 @@ void QmlMainWindow::fgReset()
+     pl_unmap_avframe(gpu, &fg_pending_real);
+     fg_pending_real = {};
+     fg_has_pending_real = false;
+-    fg_outputs = fg_output_index = fg_fourx_cooldown = 0;
++    fg_outputs = fg_output_index = 0;
+     fg_output_step_us = 0;
+-    fg_native60_cooldown = fg_native60_overruns = 0;
+     av_frame_free(&fg_previous_input);
+     fg_source_rate.reset(stream_configured_frame_interval_ms < 21.0 ? 60 : 30);
+     fg_input_fps.store(0.0);
+@@ -6752,7 +6751,7 @@ void QmlMainWindow::fgPushFrame(const struct pl_frame &frame, qint64 now_us, qin
+ 
+     const qint64 interval_us = static_cast<qint64>(fg_interval_ms * 1000.0);
+     qint64 due = now_us + fg_buffer_us;
+-    if (!fg_low_latency && fg_last_due_us > 0)
++    if (!fg_low_latency && fg_target_fps != 120 && fg_last_due_us > 0)
+         due = qMax(due, fg_last_due_us + interval_us * 3 / 4);
+     if (due > now_us + fg_buffer_us + interval_us) {
+         // Fell too far behind (burst after a long stall): drop what is queued
+@@ -6764,7 +6763,7 @@ void QmlMainWindow::fgPushFrame(const struct pl_frame &frame, qint64 now_us, qin
+         fg_queue.clear();
+         due = now_us + fg_buffer_us;
+     }
+-    while (fg_queue.size() >= (fg_low_latency ? 1u : 3u)) {
++    while (fg_queue.size() >= ((fg_low_latency || fg_target_fps == 120) ? 1u : 3u)) {
+         pl_unmap_avframe(placeboGpu(), &fg_queue.front().frame);
+         fg_queue.pop_front();
+         fg_stat_skipped++;
+@@ -6774,45 +6773,43 @@ void QmlMainWindow::fgPushFrame(const struct pl_frame &frame, qint64 now_us, qin
+     fg_queue_peak = std::max(fg_queue_peak, fg_queue.size());
+ }
+ 
+-bool QmlMainWindow::fgProcessDue(qint64 now_us, bool displayFourX)
++bool QmlMainWindow::fgProcessDue(qint64 now_us)
+ {
+     // With VSync (FIFO) every present holds the screen for a full refresh, so
+     // two images in one render would hide the first: advance one image per
+     // render and come back right away for the next one.
+-    const bool one_per_render = present_vsync_enabled || fg_low_latency || fg_target_fps == 120;
++    const bool throughput120 = fg_target_fps == 120;
++    // The depth-one FIFO already paces presentation. Avoid a second timer
++    // between ready images at 120; immediate-mode still needs a software clock.
++    const bool fifo_paces_phases = throughput120 && present_vsync_enabled;
++    const bool one_per_render = present_vsync_enabled || fg_low_latency || throughput120;
+     bool advanced = false;
+     constexpr qint64 slack_us = 1000; // timers fire up to ~1 ms early/late
+     const int source_fps = fg_source_override ? fg_source_override : fg_source_rate.rate();
+     const qint64 half_us = 500000 / source_fps;
+     for (;;) {
++        if (advanced && one_per_render)
++            break;
+         if (fg_has_pending_real) {
+-            const bool newer = !fg_queue.empty() && (fg_low_latency || fg_outputs == 3);
+-            if (!FrameGenDeadline::realIsDue(now_us, fg_real_due_us, slack_us, newer)) {
+-                const int next_index = fg_output_index + 1;
++            const bool newer = !throughput120 && fg_low_latency && !fg_queue.empty();
++            const int next_index = fg_output_index + 1;
++            const bool keep_phase = FrameGenDeadline::finishPhases(fg_target_fps, next_index, fg_outputs);
++            if (keep_phase || (!fifo_paces_phases &&
++                !FrameGenDeadline::realIsDue(now_us, fg_real_due_us, slack_us, newer))) {
+                 if (next_index >= fg_outputs)
+                     break;
+                 const qint64 slot_due = fg_real_due_us - (fg_outputs - next_index) * fg_output_step_us;
+-                if (now_us + slack_us < slot_due)
++                if (!fifo_paces_phases && now_us + slack_us < slot_due)
+                     break;
+-                // Advance at most once per display slot and discard missed phases.
+-                const qint64 late_slots = qMax<qint64>(0, (now_us - slot_due) / fg_output_step_us);
+-                fg_output_index = qMin(fg_outputs - 1, next_index + static_cast<int>(late_slots));
+-                fg_deadline_skips += fg_output_index - next_index;
+-                if (late_slots && fg_outputs == 3)
+-                    fg_fourx_cooldown = 45;
+-                fg_shown_due_us = fg_real_due_us - (fg_outputs - fg_output_index) * fg_output_step_us;
++                fg_output_index = next_index;
++                fg_shown_due_us = slot_due;
+                 meas_new_image = true;
+                 fg_stat_mid++;
+                 fg_win_mid++;
+                 advanced = true;
+                 break;
+             }
+-            const int missed = fg_outputs - fg_output_index - 1;
+-            if (missed > 0) {
+-                fg_deadline_skips += missed;
+-                if (fg_outputs == 3)
+-                    fg_fourx_cooldown = 45;
+-            }
++            fg_deadline_skips += fg_outputs - next_index;
+             pl_unmap_avframe(placeboGpu(), &fg_shown);
+             fg_shown = fg_pending_real;
+             fg_shown_pts = fg_pending_real_pts;
+@@ -6834,14 +6831,12 @@ bool QmlMainWindow::fgProcessDue(qint64 now_us, bool displayFourX)
+         }
+         if (fg_queue.empty() || now_us + slack_us < fg_queue.front().due_us)
+             break;
+-        if (advanced && one_per_render)
+-            break;
+         FgQueued next = fg_queue.front();
+         fg_queue.pop_front();
+         if (now_us - next.due_us > half_us)
+             fg_stat_late++;
+         const struct pl_frame *a = fg_shown.num_planes > 0 ? &fg_shown : nullptr;
+-        const bool drain = fg_drain && a;
++        const bool drain = !throughput120 && fg_drain && a;
+         const double stream_ms = 1000.0 / source_fps;
+         const double pts_delta_ms = (next.pts - fg_shown_pts) * 1000.0;
+         const bool discontinuity = next.recovered || (a &&
+@@ -6849,44 +6844,25 @@ bool QmlMainWindow::fgProcessDue(qint64 now_us, bool displayFourX)
+         // Re-prime luma with the incoming real frame after recovery, a PTS gap,
+         // or a FIFO drain. There is no usable midpoint for the skipped slot.
+         const qint64 decision_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
+-        const qint64 phase_step_us = 1000000 / fg_target_fps;
+-        const qint64 anchor_us = (fg_low_latency || fg_target_fps == 120)
++        qint64 anchor_us = fg_low_latency
+             ? next.in_us + fg_buffer_us : qMax(next.due_us, now_us);
+-        const bool cooling = fg_fourx_cooldown > 0;
+-        if (cooling)
+-            --fg_fourx_cooldown;
+-        const bool protect_native60 = source_fps == 60 && fg_native60_cooldown > 0;
+-        if (protect_native60)
+-            --fg_native60_cooldown;
+-        const int display_target = fg_target_fps == 120 && (!displayFourX || protect_native60)
+-            ? 60 : fg_target_fps;
+-        if (protect_native60 && fg_target_fps == 120)
+-            ++fg_native60_fallbacks;
+-        int count = FrameGenSourceRate::generated(source_fps, display_target, !cooling);
+-        if (count == 3 && decision_us > anchor_us + phase_step_us / 2) {
+-            count = 1;
+-            fg_fourx_cooldown = 45;
+-        }
+-        if (source_fps == 30 && fg_target_fps == 120 && count == 1)
+-            ++fg_p4_fallbacks;
+-        // When four phases are not sustainable, a 30 FPS pair uses the 60 FPS spacing.
+-        qint64 step_us = count == 3 ? phase_step_us : half_us;
++        const int count = FrameGenSourceRate::generated(source_fps, fg_target_fps, true);
++        qint64 step_us = count == 3 ? 1000000 / 120 : half_us;
+         qint64 real_due_us = anchor_us + qMax(1, count) * step_us;
+-        const bool require_deadline = fg_low_latency || fg_target_fps == 120;
++        const bool require_deadline = FrameGenDeadline::enforceCutoff(fg_target_fps, fg_low_latency);
+         const qint64 compute_budget = qMin(fg_compute_budget_us, half_us - 3000);
+         const bool late_before_compute = require_deadline && count > 0 && a && !drain && !discontinuity
+             && !FrameGenDeadline::canStart(decision_us, real_due_us, compute_budget);
+         const struct pl_frame *previous = drain || discontinuity || late_before_compute ? nullptr : a;
+         bool midpoint = false;
+         if (count > 0 && frame_interp)
+-            midpoint = frame_interp->interpolate(previous, &next.frame, count);
++            midpoint = frame_interp->interpolate(previous, &next.frame, count, throughput120 && source_fps == 60);
+         else if (frame_interp)
+             frame_interp->reset();
+         const int outputs = midpoint ? frame_interp->generatedCount() : 0;
+         if (count == 3 && outputs == 1) {
+             step_us = half_us;
+             real_due_us = anchor_us + step_us;
+-            fg_fourx_cooldown = 45;
+             ++fg_p4_fallbacks;
+         }
+         const qint64 after_compute = static_cast<qint64>(chiaki_time_now_monotonic_us());
+@@ -6895,13 +6871,14 @@ bool QmlMainWindow::fgProcessDue(qint64 now_us, bool displayFourX)
+         if (late_before_compute || late_after_compute)
+             fg_deadline_skips += qMax(1, count);
+         if (midpoint && !late_after_compute) {
++            if (throughput120) {
++                anchor_us = qMax(next.due_us, after_compute);
++                real_due_us = anchor_us + outputs * step_us;
++            }
+             fg_outputs = outputs;
+             fg_output_step_us = step_us;
+-            fg_output_index = qBound(0, static_cast<int>((after_compute - anchor_us) / step_us), outputs - 1);
+-            fg_deadline_skips += fg_output_index;
+-            if (fg_output_index > 0 && outputs == 3)
+-                fg_fourx_cooldown = 45;
+-            fg_shown_due_us = anchor_us + fg_output_index * step_us;
++            fg_output_index = 0;
++            fg_shown_due_us = anchor_us;
+             fg_pending_real = next.frame;
+             fg_pending_real_in_us = next.in_us;
+             fg_pending_real_pts = next.pts;
+@@ -6937,7 +6914,8 @@ bool QmlMainWindow::fgProcessDue(qint64 now_us, bool displayFourX)
+     // Arm the next wake-up.
+     qint64 next_due = 0;
+     if (fg_has_pending_real)
+-        next_due = fg_real_due_us - qMax(0, fg_outputs - fg_output_index - 1) * fg_output_step_us;
++        next_due = fifo_paces_phases ? now_us
++            : fg_real_due_us - qMax(0, fg_outputs - fg_output_index - 1) * fg_output_step_us;
+     else if (!fg_queue.empty())
+         next_due = fg_queue.front().due_us;
+     // (A due frame held back by one_per_render needs a fresh wake-up even if
+@@ -6969,7 +6947,7 @@ void QmlMainWindow::measPresented(qint64 present_us, bool deferred)
+             meas_deferred++;
+     }
+     meas_new_in_us = 0;
+-    if (meas_new_image && frame_interp && present_vsync_enabled && fg_shown_due_us > 0 && present_us > fg_shown_due_us) {
++    if (meas_new_image && frame_interp && fg_target_fps != 120 && present_vsync_enabled && fg_shown_due_us > 0 && present_us > fg_shown_due_us) {
+         // Normal lag (render + GPU + wait for vblank) is under a refresh; a
+         // full FIFO adds one more. Drain one slot when it stays above ~1.1.
+         const double slot_us = fg_output_step_us > 0 ? fg_output_step_us : 1000000.0 / fg_target_fps;
+@@ -6981,17 +6959,6 @@ void QmlMainWindow::measPresented(qint64 present_us, bool deferred)
+         }
+     }
+     if (meas_new_image) {
+-        const int effective_source = fg_source_override ? fg_source_override : fg_source_rate.rate();
+-        if (effective_source == 60 && fg_target_fps == 120 && fg_showing_mid && fg_has_pending_real) {
+-            // Use observed submission delay as a feedback signal. Repeated
+-            // overruns temporarily restore native 60 FPS before retrying.
+-            const bool overrun = present_us + FrameGenDeadline::renderReserve >= fg_real_due_us;
+-            fg_native60_overruns = overrun ? fg_native60_overruns + 1 : 0;
+-            if (fg_native60_overruns >= 4) {
+-                fg_native60_cooldown = 45;
+-                fg_native60_overruns = 0;
+-            }
+-        }
+         meas_new_image = false;
+         if (meas_last_image_us > 0 && present_us > meas_last_image_us) {
+             if (!fg_present_window_us)
+@@ -7062,7 +7029,6 @@ void QmlMainWindow::measPresented(qint64 present_us, bool deferred)
+              << " target_fps=" << fg_target_fps << " source_cadence=" << (fg_source_override ? fg_source_override : fg_source_rate.rate())
+              << " input_fps=" << fg_input_fps.load() << " unique_fps=" << fg_unique_fps.load()
+              << " duplicates=" << fg_duplicates << " fourx_fallbacks=" << fg_p4_fallbacks
+-             << " native60_fallbacks=" << fg_native60_fallbacks
+              << " hdr_source=" << fg_hdr_input.load() << " hdr_swapchain=" << fg_hdr_output.load()
+              << " queue_peak=" << fg_queue_peak << " deadline_skips=" << fg_deadline_skips
+              << " low_latency=" << fg_low_latency << " presents=" << meas_presents << " presents_skipped=" << fg_presents_skipped;
+@@ -7093,7 +7059,7 @@ void QmlMainWindow::measPresented(qint64 present_us, bool deferred)
+     meas_deferred = 0;
+     meas_presents = 0;
+     fg_queue_peak = fg_queue.size();
+-    fg_deadline_skips = fg_duplicates = fg_p4_fallbacks = fg_native60_fallbacks = 0;
++    fg_deadline_skips = fg_duplicates = fg_p4_fallbacks = 0;
+     fg_presents_skipped = 0;
+ }
+ 
+@@ -7549,7 +7515,7 @@ void QmlMainWindow::render()
+         if (frame_interp && (fg_shown.num_planes > 0 || !fg_queue.empty() || fg_has_pending_real)) {
+             fg_active = true;
+             const qint64 now_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
+-            fg_advanced = fgProcessDue(now_us, refresh_rate >= 110.0);
++            fg_advanced = fgProcessDue(now_us);
+             fgLogStats(now_us);
+         }
+         // With VSync (FIFO) a present that brings no new image still takes a
+-- 
+2.39.3 (Apple Git-146)
+

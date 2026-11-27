@@ -37,4 +37,4 @@ scripts/audit-app.py dist/Chiaki-ng-FrameGen-Sonoma.app --arm64-only
 
 ## HDR 与 120 FPS 候选包
 
-本分支默认编译到 `build/hdr120-client`，输出到 `releases/hdr120/dist`。`scripts/test-offline.sh` 执行 SDR/HDR 时相、PQ 和 1080p 60→120 GPU 验证。`PHASE3_HDR120.md` 记录实机步骤。
+本分支默认编译到 `build/hdr120-client`，默认打包到 `releases/hdr120-throughput/dist`。`scripts/test-offline.sh` 执行 SDR/HDR 时相、PQ 和 1080p 60→120 GPU 验证。`PHASE3_HDR120.md` 记录实机步骤。
