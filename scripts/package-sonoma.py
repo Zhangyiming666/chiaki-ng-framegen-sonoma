@@ -2,6 +2,7 @@
 """Assemble and audit the locally signed Sonoma development bundle."""
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -19,11 +20,13 @@ ROOT = Path(__file__).resolve().parent.parent
 DEPS = ROOT / "dependencies"
 QT = DEPS / "qt-sonoma"
 ENV = DEPS / "env"
-DIST = ROOT / "dist"
+DIST = ROOT / os.environ.get("CHIAKI_DIST", "releases/p25/dist")
+CLIENT = ROOT / os.environ.get("CHIAKI_CLIENT_BUILD", "build/p25-client")
+MINIUPNPC = Path(os.environ.get("CHIAKI_MINIUPNPC_SOURCE", CLIENT / "_deps/miniupnpc-src"))
 NAME = "Chiaki-ng-FrameGen-Sonoma"
-SOURCE = ROOT / "build/client/gui" / (NAME + ".app")
+SOURCE = CLIENT / "gui" / (NAME + ".app")
 SEARCH = (QT / "lib", DEPS / "sonoma/lib", ENV / "lib",
-          ROOT / "build/client/third-party/cpp-steam-tools")
+          CLIENT / "third-party/cpp-steam-tools")
 SIGN = ("/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none")
 
 
@@ -140,7 +143,7 @@ def package(app):
         source = ROOT / "framegen-fork/third-party" / component
         for name in names:
             shutil.copyfile(source / name, dest / name)
-    shutil.copyfile(ROOT / "build/client/_deps/miniupnpc-src/miniupnpc/LICENSE",
+    shutil.copyfile(MINIUPNPC / "miniupnpc/LICENSE",
                     license_dir / "miniupnpc.txt")
     records = [json.loads(p.read_text()) for p in (ENV / "conda-meta").glob("*.json")]
     manifest = []
@@ -169,11 +172,11 @@ def package(app):
     run("/usr/bin/codesign", "--verify", "--deep", app)
     run("/usr/bin/plutil", "-lint", contents / "Info.plist")
     print(run("/usr/bin/python3", ROOT / "scripts/audit-app.py", app, "--arm64-only",
-              "--inventory", ROOT / "build/sonoma-mach-o.tsv"), end="")
+              "--inventory", CLIENT / "sonoma-mach-o.tsv"), end="")
 
 
 def main():
-    DIST.mkdir(exist_ok=True)
+    DIST.mkdir(parents=True, exist_ok=True)
     final = DIST / (NAME + ".app")
     with tempfile.TemporaryDirectory(prefix="package-", dir=ROOT / "build") as directory:
         staging = Path(directory) / "bundle"

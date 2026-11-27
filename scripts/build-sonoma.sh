@@ -8,6 +8,12 @@ local_prefix="$root/dependencies/sonoma"
 headers="$root/dependencies/libplacebo/3rdparty/Vulkan-Headers/include"
 qt="$root/dependencies/qt-sonoma"
 sdk="$(xcrun --sdk macosx --show-sdk-path)"
+client_build="${CHIAKI_CLIENT_BUILD:-build/p25-client}"
+placebo_build="$root/build/placebo"
+if [[ -f "$placebo_build/build.ninja" ]] &&
+   ! /usr/bin/grep -Fq "$root/dependencies/libplacebo" "$placebo_build/build.ninja"; then
+    placebo_build="$root/build/placebo-local"
+fi
 mkdir -p build "$local_prefix"
 export PATH="$deps/bin:$PATH"
 export SDKROOT="$sdk" MACOSX_DEPLOYMENT_TARGET=14.0
@@ -20,15 +26,19 @@ if [[ ! -e "$qt/include/QtGui/QVulkanInstance" ]]; then
     exit 1
 fi
 
-if [[ ! -f "$root/build/placebo/build.ninja" ]]; then
-    meson setup "$root/build/placebo" "$root/dependencies/libplacebo" \
+if [[ ! -f "$placebo_build/build.ninja" ]]; then
+    "$deps/bin/python" -m mesonbuild.mesonmain setup "$placebo_build" "$root/dependencies/libplacebo" \
         --prefix="$local_prefix" --libdir=lib --buildtype=release --wrap-mode=nodownload \
         -Dvulkan=enabled -Dvk-proc-addr=enabled -Dshaderc=enabled -Dtests=false -Ddemos=false
 fi
-meson compile -C "$root/build/placebo"
-meson install -C "$root/build/placebo" --no-rebuild
+"$deps/bin/python" -m mesonbuild.mesonmain compile -C "$placebo_build"
+"$deps/bin/python" -m mesonbuild.mesonmain install -C "$placebo_build" --no-rebuild
 
-cmake -S framegen-fork -B build/client -G Ninja \
+source_args=()
+if [[ -n "${CHIAKI_MINIUPNPC_SOURCE:-}" ]]; then
+    source_args+=("-DFETCHCONTENT_SOURCE_DIR_MINIUPNPC=$CHIAKI_MINIUPNPC_SOURCE")
+fi
+cmake -S framegen-fork -B "$client_build" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release -DCHIAKI_SONOMA_BUILD=ON \
     -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
     -DCMAKE_OSX_SYSROOT="$sdk" "-DCMAKE_PREFIX_PATH=$qt;$local_prefix;$deps" \
@@ -37,6 +47,6 @@ cmake -S framegen-fork -B build/client -G Ninja \
     -DVulkan_LIBRARY="$deps/lib/libvulkan.dylib" -DPKG_CONFIG_EXECUTABLE="$PKG_CONFIG" -DOPENSSL_ROOT_DIR="$deps" \
     -DPYTHON_EXECUTABLE="$deps/bin/python" -DCHIAKI_ENABLE_CLI=OFF \
     -DCHIAKI_ENABLE_STEAMDECK_NATIVE=OFF -DCHIAKI_USE_SYSTEM_NANOPB=OFF \
-    -DCHIAKI_USE_SYSTEM_JERASURE=OFF -DCHIAKI_LIB_MINIUPNPC_EXTERNAL_PROJECT=ON
-cmake --build build/client --parallel "${CHIAKI_BUILD_JOBS:-$(sysctl -n hw.ncpu)}"
-ctest --test-dir build/client --output-on-failure
+    -DCHIAKI_USE_SYSTEM_JERASURE=OFF -DCHIAKI_LIB_MINIUPNPC_EXTERNAL_PROJECT=ON "${source_args[@]}"
+cmake --build "$client_build" --parallel "${CHIAKI_BUILD_JOBS:-$(sysctl -n hw.ncpu)}"
+ctest --test-dir "$client_build" --output-on-failure

@@ -1,0 +1,431 @@
+From 2a580122bf7721b13ac67fd437a42a5e2cb452e5 Mon Sep 17 00:00:00 2001
+From: Chiaki Sonoma Development <chiaki-sonoma@localhost>
+Date: Sat, 28 Nov 2026 00:40:04 +0800
+Subject: [PATCH] Prioritize real-frame deadlines in an opt-in Sonoma
+ low-latency mode
+
+---
+ gui/CMakeLists.txt             |  4 +--
+ gui/include/framegendeadline.h | 32 ++++++++++++++++++++++
+ gui/include/qmlmainwindow.h    |  4 +++
+ gui/include/qmlsettings.h      |  4 +++
+ gui/include/settings.h         |  3 +++
+ gui/src/main.cpp               | 25 ++++++++++++-----
+ gui/src/qml/SettingsDialog.qml | 26 +++++++++++++++++-
+ gui/src/qmlmainwindow.cpp      | 49 +++++++++++++++++++++++++---------
+ gui/src/qmlsettings.cpp        | 14 ++++++++++
+ 9 files changed, 139 insertions(+), 22 deletions(-)
+ create mode 100644 gui/include/framegendeadline.h
+
+diff --git a/gui/CMakeLists.txt b/gui/CMakeLists.txt
+index da0d29a7..95b4e43c 100755
+--- a/gui/CMakeLists.txt
++++ b/gui/CMakeLists.txt
+@@ -161,8 +161,8 @@ if(CHIAKI_SONOMA_BUILD)
+     target_compile_definitions(chiaki PRIVATE CHIAKI_SONOMA_BUILD)
+     set_target_properties(chiaki PROPERTIES
+         OUTPUT_NAME "Chiaki-ng-FrameGen-Sonoma"
+-        MACOSX_BUNDLE_BUNDLE_NAME "Chiaki-ng FrameGen Sonoma"
+-        MACOSX_BUNDLE_GUI_IDENTIFIER "local.chiaki.sonoma-framegen")
++        MACOSX_BUNDLE_BUNDLE_NAME "Chiaki-ng FrameGen Sonoma P2.5"
++        MACOSX_BUNDLE_GUI_IDENTIFIER "local.chiaki.sonoma-framegen-p25")
+ endif()
+ 
+ install(TARGETS chiaki
+diff --git a/gui/include/framegendeadline.h b/gui/include/framegendeadline.h
+new file mode 100644
+index 00000000..0ba3a4c0
+--- /dev/null
++++ b/gui/include/framegendeadline.h
+@@ -0,0 +1,32 @@
++// SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
++#pragma once
++
++#include <cstdint>
++
++namespace FrameGenDeadline {
++using Micros = std::int64_t;
++
++// Reserve render/submit time outside the measured flow and synthesis budget.
++constexpr Micros renderReserve = 2000;
++constexpr Micros defaultComputeBudget = 6000;
++
++constexpr Micros realDue(Micros delivery, Micros sourceInterval)
++{
++    return delivery + sourceInterval / 2;
++}
++
++constexpr bool canStart(Micros now, Micros due, Micros computeBudget)
++{
++    return due - now >= computeBudget + renderReserve;
++}
++
++constexpr bool canSubmit(Micros now, Micros due)
++{
++    return due - now >= renderReserve;
++}
++
++constexpr bool realIsDue(Micros now, Micros due, Micros slack, bool newerReady)
++{
++    return newerReady || now + slack >= due;
++}
++}
+diff --git a/gui/include/qmlmainwindow.h b/gui/include/qmlmainwindow.h
+index de229f70..a9b1b32f 100644
+--- a/gui/include/qmlmainwindow.h
++++ b/gui/include/qmlmainwindow.h
+@@ -332,6 +332,10 @@ private:
+     qint64 fg_last_frame_us = 0;
+     double fg_interval_ms = 33.333;
+     int fg_buffer_us = 8000;
++    bool fg_low_latency = false;
++    qint64 fg_compute_budget_us = 6000;
++    quint64 fg_deadline_skips = 0;
++    size_t fg_queue_peak = 0;
+     qint64 fg_last_log_us = 0;
+     qint64 fg_tick_scheduled_us = 0;
+     quint64 fg_stat_mid = 0, fg_stat_real = 0, fg_stat_skipped = 0, fg_stat_late = 0;
+diff --git a/gui/include/qmlsettings.h b/gui/include/qmlsettings.h
+index ed79ebef..60fd5395 100644
+--- a/gui/include/qmlsettings.h
++++ b/gui/include/qmlsettings.h
+@@ -101,6 +101,7 @@ class QmlSettings : public QObject
+ 	Q_PROPERTY(int placeboFrameMixer READ placeboFrameMixer WRITE setPlaceboFrameMixer NOTIFY placeboFrameMixerChanged)
+ 	Q_PROPERTY(bool directFrameMapping READ directFrameMapping WRITE setDirectFrameMapping NOTIFY directFrameMappingChanged)
+ 	Q_PROPERTY(bool frameGenEnabled READ frameGenEnabled WRITE setFrameGenEnabled NOTIFY frameGenEnabledChanged)
++	Q_PROPERTY(bool frameGenLowLatency READ frameGenLowLatency WRITE setFrameGenLowLatency NOTIFY frameGenLowLatencyChanged)
+ 	Q_PROPERTY(int frameGenBufferMs READ frameGenBufferMs WRITE setFrameGenBufferMs NOTIFY frameGenBufferMsChanged)
+ 	Q_PROPERTY(int frameGenQuality READ frameGenQuality WRITE setFrameGenQuality NOTIFY frameGenQualityChanged)
+ 	Q_PROPERTY(bool placeboDeinterlaceEnabled READ placeboDeinterlaceEnabled WRITE setPlaceboDeinterlaceEnabled NOTIFY placeboDeinterlaceEnabledChanged)
+@@ -352,6 +353,8 @@ public:
+     void setDirectFrameMapping(bool enabled);
+     bool frameGenEnabled() const;
+     void setFrameGenEnabled(bool enabled);
++    bool frameGenLowLatency() const;
++    void setFrameGenLowLatency(bool enabled);
+     int frameGenBufferMs() const;
+     void setFrameGenBufferMs(int ms);
+     int frameGenQuality() const;
+@@ -714,6 +717,7 @@ signals:
+     void placeboFrameMixerChanged();
+     void directFrameMappingChanged();
+     void frameGenEnabledChanged();
++    void frameGenLowLatencyChanged();
+     void frameGenBufferMsChanged();
+     void frameGenQualityChanged();
+     void placeboDeinterlaceEnabledChanged();
+diff --git a/gui/include/settings.h b/gui/include/settings.h
+index 1a511bd5..c2e56a65 100644
+--- a/gui/include/settings.h
++++ b/gui/include/settings.h
+@@ -532,6 +532,9 @@ class Settings : public QObject
+ 
+ 		// Frame generation (30 -> 60 fps optical flow interpolation, Vulkan + direct mapping only).
+ 		// Read when the Vulkan device is created, so changing it needs a restart.
++		bool GetFrameGenLowLatency() const { return settings.value("settings/framegen_low_latency", false).toBool(); }
++		void SetFrameGenLowLatency(bool enabled) { settings.setValue("settings/framegen_low_latency", enabled); }
++
+ 		bool GetFrameGenEnabled() const { return settings.value("settings/framegen_enabled", true).toBool(); }
+ 		void SetFrameGenEnabled(bool enabled) { settings.setValue("settings/framegen_enabled", enabled); }
+ 		// Jitter buffer in ms (0..50): smoother pacing on a jittery network, at the cost of latency.
+diff --git a/gui/src/main.cpp b/gui/src/main.cpp
+index 84ded972..d6dd9247 100644
+--- a/gui/src/main.cpp
++++ b/gui/src/main.cpp
+@@ -77,10 +77,10 @@ int real_main(int argc, char *argv[])
+ 	qRegisterMetaType<ChiakiLogLevel>();
+ 
+ #ifdef CHIAKI_SONOMA_BUILD
+-	QGuiApplication::setOrganizationName("ChiakiFrameGenSonoma");
+-	QGuiApplication::setOrganizationDomain("local.chiaki.sonoma-framegen");
+-	QGuiApplication::setApplicationName("ChiakiFrameGenSonoma");
+-	QGuiApplication::setApplicationDisplayName("Chiaki-ng FrameGen Sonoma");
++	QGuiApplication::setOrganizationName("ChiakiFrameGenSonomaP25");
++	QGuiApplication::setOrganizationDomain("local.chiaki.sonoma-framegen-p25");
++	QGuiApplication::setApplicationName("ChiakiFrameGenSonomaP25");
++	QGuiApplication::setApplicationDisplayName("Chiaki-ng FrameGen Sonoma P2.5");
+ #else
+ 	QGuiApplication::setOrganizationName("Chiaki");
+ 	QGuiApplication::setApplicationName("Chiaki");
+@@ -218,6 +218,12 @@ int real_main(int argc, char *argv[])
+ 		"seconds", "25");
+ 	parser.addOption(offline_probe);
+ 	parser.addOption(probe_seconds);
++	const QCommandLineOption probe_low_latency("offline-low-latency", "Use Low Latency for the offline probe.");
++	const QCommandLineOption probe_vsync("offline-vsync", "Offline probe VSync.", "on|off", "on");
++	const QCommandLineOption probe_buffer("offline-buffer-ms", "Offline probe FG buffer.", "milliseconds", "0");
++	parser.addOption(probe_low_latency);
++	parser.addOption(probe_vsync);
++	parser.addOption(probe_buffer);
+ #endif
+ 
+ 	parser.process(app);
+@@ -227,12 +233,16 @@ int real_main(int argc, char *argv[])
+ 		const QString mode = parser.value(offline_probe);
+ 		const QString scratch = qEnvironmentVariable("CHIAKI_PROBE_SETTINGS");
+ 		const int seconds = parser.value(probe_seconds).toInt();
++		bool buffer_ok = false;
++		const int buffer_ms = parser.value(probe_buffer).toInt(&buffer_ok);
++		const QString vsync = parser.value(probe_vsync);
+ 		const bool small = mode == "720p-fast";
+ 		const bool disabled = mode == "1080p-off";
+ 		const bool balanced = mode == "1080p-balanced";
+ 		if ((!small && !disabled && !balanced && mode != "1080p-fast")
+ 		    || !QDir::isAbsolutePath(scratch) || !QFileInfo(scratch).isDir()
+-		    || seconds < 15 || seconds > 60) {
++		    || seconds < 15 || seconds > 60 || !buffer_ok || buffer_ms < 0 || buffer_ms > 50
++		    || (vsync != "on" && vsync != "off")) {
+ 			qCritical("Invalid offline probe mode, duration or scratch settings directory.");
+ 			return 2;
+ 		}
+@@ -242,11 +252,12 @@ int real_main(int argc, char *argv[])
+ 		probe_settings.SetDiscoveryEnabled(false);
+ 		probe_settings.SetRenderBackend(RenderBackend::Vulkan);
+ 		probe_settings.SetVulkanStartupPending(false);
+-		probe_settings.SetVSyncEnabled(true);
++		probe_settings.SetVSyncEnabled(vsync == "on");
+ 		probe_settings.SetDirectFrameMapping(true);
+ 		probe_settings.SetFrameGenEnabled(!disabled);
+ 		probe_settings.SetFrameGenQuality(balanced ? 1 : 2);
+-		probe_settings.SetFrameGenBufferMs(0);
++		probe_settings.SetFrameGenLowLatency(parser.isSet(probe_low_latency));
++		probe_settings.SetFrameGenBufferMs(buffer_ms);
+ 		QmlMainWindow window(&probe_settings);
+ 		if (window.runtimeRendererBackend() != static_cast<int>(RenderBackend::Vulkan)
+ 		    || (!disabled && !window.frameGenAvailable())) {
+diff --git a/gui/src/qml/SettingsDialog.qml b/gui/src/qml/SettingsDialog.qml
+index 66d4f5ed..5623ac0e 100644
+--- a/gui/src/qml/SettingsDialog.qml
++++ b/gui/src/qml/SettingsDialog.qml
+@@ -1067,6 +1067,30 @@ DialogView {
+                         text: qsTr("(High)")
+                     }
+ 
++                    Label {
++                        Layout.alignment: Qt.AlignRight
++                        text: qsTr("Frame Generation Latency:")
++                    }
++
++                    C.ComboBox {
++                        Layout.preferredWidth: 400
++                        enabled: frameGenCheck.enabled && Chiaki.settings.frameGenEnabled
++                        model: [qsTr("Balanced"), qsTr("Low Latency")]
++                        currentIndex: Chiaki.settings.frameGenLowLatency ? 1 : 0
++                        onActivated: (index) => {
++                            const lowLatency = index === 1;
++                            if (lowLatency === Chiaki.settings.frameGenLowLatency)
++                                return;
++                            Chiaki.settings.frameGenLowLatency = lowLatency;
++                            if (Chiaki.settings.restartApplication())
++                                Qt.quit();
++                        }
++                        ToolTip.visible: hovered
++                        ToolTip.text: qsTr("Low Latency uses no generation buffer and skips generated frames when the next source frame is due.")
++                    }
++
++                    Item { }
++
+                     Label {
+                         Layout.alignment: Qt.AlignRight
+                         text: qsTr("Frame Generation Buffer:")
+@@ -1075,7 +1099,7 @@ DialogView {
+                     C.ComboBox {
+                         readonly property var values: [0, 4, 8, 12, 16, 25, 33]
+                         Layout.preferredWidth: 400
+-                        enabled: frameGenCheck.enabled && Chiaki.settings.frameGenEnabled
++                        enabled: frameGenCheck.enabled && Chiaki.settings.frameGenEnabled && !Chiaki.settings.frameGenLowLatency
+                         model: values.map(v => qsTr("%1 ms").arg(v))
+                         ToolTip.visible: hovered
+                         ToolTip.text: qsTr("Holds each frame briefly so uneven network timing is smoothed out. 0 ms is best on a stable connection; try 4–8 ms if motion stutters on Wi-Fi. Adds latency equal to its value. Restarts the application.")
+diff --git a/gui/src/qmlmainwindow.cpp b/gui/src/qmlmainwindow.cpp
+index bfad569e..f0f7d358 100644
+--- a/gui/src/qmlmainwindow.cpp
++++ b/gui/src/qmlmainwindow.cpp
+@@ -8,6 +8,7 @@
+ #include "chiaki/time.h"
+ #include "streamsession.h"
+ #include "frameinterpolator.h"
++#include "framegendeadline.h"
+ 
+ #include <qpa/qplatformnativeinterface.h>
+ 
+@@ -3064,7 +3065,7 @@ void QmlMainWindow::presentFrame(ChiakiFfmpegFrame frame, int32_t frames_lost, q
+             direct_pending_frame = frame.frame;
+             direct_pending_pts = frame.pts;
+             direct_pending_recovered = frame.recovered;
+-            direct_pending_in_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
++            direct_pending_in_us = decoder_delivery_us > 0 ? decoder_delivery_us : present_entry_us;
+         }
+         if (!startup_warmup_frame_active)
+             startup_first_real_frame_queued_pending_visibility.storeRelease(1);
+@@ -5238,7 +5239,9 @@ void QmlMainWindow::init(Settings *settings, bool exit_app_on_stream_exit)
+         }
+         if (framegen_requested) {
+             frame_interp = FrameInterpolator::create(placebo_log, placebo_vulkan, settings->GetFrameGenQuality());
+-            fg_buffer_us = settings->GetFrameGenBufferMs() * 1000;
++            fg_low_latency = settings->GetFrameGenLowLatency();
++            fg_buffer_us = fg_low_latency ? 0 : settings->GetFrameGenBufferMs() * 1000;
++            fg_compute_budget_us = FrameGenDeadline::defaultComputeBudget;
+             qCInfo(chiakiGui) << "Frame generation" << (frame_interp ? "enabled" : "unavailable on this device");
+         }
+         }
+@@ -6686,7 +6689,7 @@ void QmlMainWindow::fgPushFrame(const struct pl_frame &frame, qint64 now_us, qin
+ 
+     const qint64 interval_us = static_cast<qint64>(fg_interval_ms * 1000.0);
+     qint64 due = now_us + fg_buffer_us;
+-    if (fg_last_due_us > 0)
++    if (!fg_low_latency && fg_last_due_us > 0)
+         due = qMax(due, fg_last_due_us + interval_us * 3 / 4);
+     if (due > now_us + fg_buffer_us + interval_us) {
+         // Fell too far behind (burst after a long stall): drop what is queued
+@@ -6698,13 +6701,14 @@ void QmlMainWindow::fgPushFrame(const struct pl_frame &frame, qint64 now_us, qin
+         fg_queue.clear();
+         due = now_us + fg_buffer_us;
+     }
+-    while (fg_queue.size() >= 3) {
++    while (fg_queue.size() >= (fg_low_latency ? 1u : 3u)) {
+         pl_unmap_avframe(placeboGpu(), &fg_queue.front().frame);
+         fg_queue.pop_front();
+         fg_stat_skipped++;
+     }
+     fg_queue.push_back({frame, due, in_us, pts, recovered});
+     fg_last_due_us = due;
++    fg_queue_peak = std::max(fg_queue_peak, fg_queue.size());
+ }
+ 
+ bool QmlMainWindow::fgProcessDue(qint64 now_us)
+@@ -6712,13 +6716,14 @@ bool QmlMainWindow::fgProcessDue(qint64 now_us)
+     // With VSync (FIFO) every present holds the screen for a full refresh, so
+     // two images in one render would hide the first: advance one image per
+     // render and come back right away for the next one.
+-    const bool one_per_render = present_vsync_enabled;
++    const bool one_per_render = present_vsync_enabled || fg_low_latency;
+     bool advanced = false;
+     constexpr qint64 slack_us = 1000; // timers fire up to ~1 ms early/late
+     const qint64 half_us = static_cast<qint64>(qBound(4.0, fg_interval_ms * 0.5, 30.0) * 1000.0);
+     for (;;) {
+         if (fg_has_pending_real) {
+-            if (now_us + slack_us < fg_real_due_us)
++            if (!FrameGenDeadline::realIsDue(now_us, fg_real_due_us, slack_us,
++                                             fg_low_latency && !fg_queue.empty()))
+                 break;
+             pl_unmap_avframe(placeboGpu(), &fg_shown);
+             fg_shown = fg_pending_real;
+@@ -6756,15 +6761,26 @@ bool QmlMainWindow::fgProcessDue(qint64 now_us)
+             (!std::isfinite(pts_delta_ms) || pts_delta_ms <= 0.0 || pts_delta_ms > stream_ms * 1.65));
+         // Re-prime luma with the incoming real frame after recovery, a PTS gap,
+         // or a FIFO drain. There is no usable midpoint for the skipped slot.
+-        const struct pl_frame *previous = drain || discontinuity ? nullptr : a;
+-        if (frame_interp && frame_interp->interpolate(previous, &next.frame)) {
++        const qint64 decision_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
++        const qint64 real_due_us = fg_low_latency
++            ? FrameGenDeadline::realDue(next.in_us, static_cast<qint64>(stream_ms * 1000.0))
++            : qMax(next.due_us, now_us) + half_us;
++        const bool late_before_compute = fg_low_latency && a && !drain && !discontinuity
++            && !FrameGenDeadline::canStart(decision_us, real_due_us, fg_compute_budget_us);
++        const struct pl_frame *previous = drain || discontinuity || late_before_compute ? nullptr : a;
++        const bool midpoint = frame_interp && frame_interp->interpolate(previous, &next.frame);
++        const bool late_after_compute = fg_low_latency && midpoint
++            && !FrameGenDeadline::canSubmit(static_cast<qint64>(chiaki_time_now_monotonic_us()), real_due_us);
++        if (late_before_compute || late_after_compute)
++            ++fg_deadline_skips;
++        if (midpoint && !late_after_compute) {
+             fg_shown_due_us = next.due_us;
+             fg_pending_real = next.frame;
+             fg_pending_real_in_us = next.in_us;
+             fg_pending_real_pts = next.pts;
+             fg_has_pending_real = true;
+             meas_new_image = true;
+-            fg_real_due_us = qMax(next.due_us, now_us) + half_us;
++            fg_real_due_us = real_due_us;
+             fg_showing_mid = true;
+             fg_mid_shown_us = now_us;
+             fg_stat_mid++;
+@@ -6848,6 +6864,7 @@ void QmlMainWindow::measPresented(qint64 present_us, bool deferred)
+         meas_last_log_us = present_us;
+     if (present_us - meas_last_log_us < 10 * 1000000LL)
+         return;
++    const double elapsed_s = (present_us - meas_last_log_us) / 1e6;
+     meas_last_log_us = present_us;
+ 
+     auto avg = [](const std::vector<float> &v) {
+@@ -6859,9 +6876,11 @@ void QmlMainWindow::measPresented(qint64 present_us, bool deferred)
+     const double lat_avg = avg(meas_lat_ms);
+     const double lat_max = meas_lat_ms.empty() ? 0.0 : *std::max_element(meas_lat_ms.begin(), meas_lat_ms.end());
+     const double lat_p50 = measPercentile(meas_lat_ms, 0.50);
++    const double lat_p95 = measPercentile(meas_lat_ms, 0.95);
+     const double lat_p99 = measPercentile(meas_lat_ms, 0.99);
+     const double gap_max = meas_gap_ms.empty() ? 0.0 : *std::max_element(meas_gap_ms.begin(), meas_gap_ms.end());
+     const double gap_p50 = measPercentile(meas_gap_ms, 0.50);
++    const double gap_p95 = measPercentile(meas_gap_ms, 0.95);
+     const double gap_p99 = measPercentile(meas_gap_ms, 0.99);
+     // A hitch: a new image arrived >= 1.5x later than the expected spacing
+     // (a missed 60 fps slot with FG on, a missed 30 fps frame with FG off).
+@@ -6884,16 +6903,20 @@ void QmlMainWindow::measPresented(qint64 present_us, bool deferred)
+         line.nospace() << "[fgmeasure] fg=" << (frame_interp ? "on" : "off")
+              << " lat_n=" << meas_lat_ms.size()
+              << " lat_avg_ms=" << lat_avg << " lat_p50_ms=" << lat_p50
+-             << " lat_p99_ms=" << lat_p99 << " lat_max_ms=" << lat_max
++             << " lat_p95_ms=" << lat_p95 << " lat_p99_ms=" << lat_p99 << " lat_max_ms=" << lat_max
+              << " img_n=" << meas_gap_ms.size()
+-             << " img_gap_p50_ms=" << gap_p50 << " img_gap_p99_ms=" << gap_p99
++             << " img_gap_p50_ms=" << gap_p50 << " img_gap_p95_ms=" << gap_p95 << " img_gap_p99_ms=" << gap_p99
+              << " img_gap_max_ms=" << gap_max << " hitches=" << hitches << " stalls=" << stalls
+              << " lost=" << lost << " slot_ms=" << expected_ms
+-             << " presents=" << meas_presents << " presents_skipped=" << fg_presents_skipped;
++             << " new_image_submit_fps=" << meas_gap_ms.size() / elapsed_s
++             << " queue_peak=" << fg_queue_peak << " deadline_skips=" << fg_deadline_skips
++             << " low_latency=" << fg_low_latency << " presents=" << meas_presents << " presents_skipped=" << fg_presents_skipped;
+         if (meas_deferred)
+             line << " deferred_present=" << meas_deferred;
+         if (frame_interp) {
+             const FrameInterpolator::GpuStats g = frame_interp->takeGpuStats();
++            if (g.mid.n > 0 && g.total_avg > 0.0)
++                fg_compute_budget_us = std::clamp(qRound64(g.total_avg * 1000.0), qint64(3000), qint64(10000));
+             line << " gpu_avg_ms=" << g.total_avg << " gpu_p99_ub_ms=" << g.total_p99_ub
+                  << " of_n=" << g.of.n << " of_avg=" << g.of.avg << " of_p99=" << g.of.p99 << " of_max=" << g.of.max
+                  << " luma_avg=" << g.luma.avg << " luma_p99=" << g.luma.p99
+@@ -6914,6 +6937,8 @@ void QmlMainWindow::measPresented(qint64 present_us, bool deferred)
+     meas_gap_ms.clear();
+     meas_deferred = 0;
+     meas_presents = 0;
++    fg_queue_peak = fg_queue.size();
++    fg_deadline_skips = 0;
+     fg_presents_skipped = 0;
+ }
+ 
+diff --git a/gui/src/qmlsettings.cpp b/gui/src/qmlsettings.cpp
+index b73bc7f3..8fdc8247 100644
+--- a/gui/src/qmlsettings.cpp
++++ b/gui/src/qmlsettings.cpp
+@@ -1002,6 +1002,19 @@ void QmlSettings::setFrameGenEnabled(bool enabled)
+     emit frameGenEnabledChanged();
+ }
+ 
++bool QmlSettings::frameGenLowLatency() const
++{
++    return settings->GetFrameGenLowLatency();
++}
++
++void QmlSettings::setFrameGenLowLatency(bool enabled)
++{
++    if (enabled == settings->GetFrameGenLowLatency())
++        return;
++    settings->SetFrameGenLowLatency(enabled);
++    emit frameGenLowLatencyChanged();
++}
++
+ int QmlSettings::frameGenBufferMs() const
+ {
+     return settings->GetFrameGenBufferMs();
+@@ -2010,6 +2023,7 @@ void QmlSettings::refreshAllPlaceboKeys()
+ {
+     emit directFrameMappingChanged();
+     emit frameGenEnabledChanged();
++    emit frameGenLowLatencyChanged();
+     emit frameGenBufferMsChanged();
+     emit frameGenQualityChanged();
+     emit placeboUpscalerChanged();
+-- 
+2.39.3 (Apple Git-146)
+

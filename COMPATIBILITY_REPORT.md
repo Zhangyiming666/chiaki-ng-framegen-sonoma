@@ -57,3 +57,7 @@ Fork 的 ARM64 CI 在 `macos-15` 安装 Homebrew 依赖并用 `macdeployqt` 打�
 Fork 用 libplacebo 执行 Vulkan compute。M2 Pro 走通用路径，以 Y 平面的多尺度块匹配估计双向运动，再生成中点的 Y 与 UV。NVIDIA 专有扩展仅用于其独立分支。此算法在 Sonoma 上实测运行，未引入 macOS 15/26 专有 API。Mac 路径由 VideoToolbox 解码，经 FFmpeg 传输到软件 NV12，再由 libplacebo 上传。Direct Mapping 是渲染和排队模式，Mac 当前路径仍有传输开销。
 
 发布版含 Fast、Balanced、High、缓冲选项和计划出帧统计。Sonoma 构建默认 Fast、VSync 开、0 ms；当输入时间戳跳变或恢复时，从新真实帧重新建立插值基准。HDR 走原有渲染并保留设置的源帧率。最终性能及 PS5 实机状态见 `TEST_REPORT.md`。
+
+## 第二阶段复核
+
+P2.5 候选包独立使用 `local.chiaki.sonoma-framegen-p25`。在迁移后的 macOS 14.3.1 工作区复用固定依赖并重新编译，161 个 Mach-O 的 arm64、最低系统和加载依赖检查全部通过。实测 HDR10 数据经 VideoToolbox、FFmpeg、MoltenVK 到 libplacebo 时仍保持 10 位、BT.2020/PQ 和静态 HDR10 元数据。显示器端 HDR 及 4× 呈现尚未验证，详情见 `PHASE2_PERFORMANCE.md`。

@@ -6,3 +6,5 @@
 /framegen-fork/
 __pycache__/
 .DS_Store
+
+/releases/

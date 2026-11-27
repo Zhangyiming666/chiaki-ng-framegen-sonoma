@@ -4,8 +4,9 @@ root="$(cd "$(dirname "$0")/.." && pwd -P)"
 cd "$root"
 export LC_ALL=en_US.UTF-8
 product=Chiaki-ng-FrameGen-Sonoma
-output="$root/dist/$product-arm64.dmg"
-app="$root/dist/$product.app"
+dist="${CHIAKI_DIST:-releases/p25/dist}"
+output="$root/$dist/$product-arm64.dmg"
+app="$root/$dist/$product.app"
 stage="$(mktemp -d "$root/build/dmg-stage.XXXXXX")"
 volume="$stage/volume"
 attached=0
@@ -37,4 +38,4 @@ attached=1
 /usr/bin/codesign --verify --deep --strict "$volume/$product.app"
 hdiutil detach -quiet "$volume"
 attached=0
-shasum -a 256 "dist/$product-arm64.dmg" > "$output.sha256"
+(cd "$root/$dist/.." && shasum -a 256 "$(basename "$dist")/$product-arm64.dmg") > "$output.sha256"

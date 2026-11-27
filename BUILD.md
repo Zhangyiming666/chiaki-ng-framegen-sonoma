@@ -28,3 +28,9 @@ scripts/audit-app.py dist/Chiaki-ng-FrameGen-Sonoma.app --arm64-only
 ## 开源材料
 
 `framegen-fork/` 含完整 Chiaki 修改源码、子模块和原许可证。Qt、libplacebo 和 MoltenVK 的固定来源见 bootstrap。App 的 `Contents/Resources/Licenses` 提供版权许可和依赖清单。此交付面向当前机器的本地开发与验证。对外再发布时需随发行形式提供相应源代码及所有适用许可材料，详见 `THIRD_PARTY.md`。
+
+## 第二阶段并行构建
+
+此分支默认写入 `build/p25-client` 和 `releases/p25/dist`。原 `dist/` 是用户实测的 P2 稳定版，另有 `releases/p2-stable/dist/` 封存副本。在迁移后的本机工作区，Vulkan Qt 与已安装依赖可复用，libplacebo 用当前路径重新配置。首次构建可用 `CHIAKI_MINIUPNPC_SOURCE` 指向已按源码 SHA-256 验证的本地 miniupnp 源码目录，以替代联网获取。
+
+用 `scripts/test-stage2-hdr-decode.sh` 执行无窗口 HDR10 解码与 GPU 映射测试。候选应用的手动呈现探针另支持 `--offline-low-latency`、`--offline-vsync on|off`、`--offline-buffer-ms`。实际驾驶对照与指标定义见 `PHASE2_PERFORMANCE.md`。
