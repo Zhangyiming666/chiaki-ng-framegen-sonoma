@@ -1,0 +1,26 @@
+From 2ae5255b2d227bcbfc8c86e316c02ae414db34c1 Mon Sep 17 00:00:00 2001
+From: Chiaki Sonoma Development <chiaki-sonoma@localhost>
+Date: Sat, 28 Nov 2026 00:01:19 +0800
+Subject: [PATCH 6/6] Initialize the offline probe with an explicit settings
+ profile
+
+---
+ gui/src/main.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/gui/src/main.cpp b/gui/src/main.cpp
+index a86b925a..95ab634c 100644
+--- a/gui/src/main.cpp
++++ b/gui/src/main.cpp
+@@ -239,7 +239,7 @@ int real_main(int argc, char *argv[])
+ 		QSettings::setDefaultFormat(QSettings::IniFormat);
+ 		QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, scratch);
+ 		QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, scratch);
+-		Settings probe_settings;
++		Settings probe_settings{QString{}};
+ 		probe_settings.SetDiscoveryEnabled(false);
+ 		probe_settings.SetRenderBackend(RenderBackend::Vulkan);
+ 		probe_settings.SetVulkanStartupPending(false);
+-- 
+2.39.3 (Apple Git-146)
+

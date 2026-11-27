@@ -1,0 +1,183 @@
+From db40af49d54b8bd0a218be6d34c5e8e8b31b89d7 Mon Sep 17 00:00:00 2001
+From: Chiaki Sonoma Development <chiaki-sonoma@localhost>
+Date: Fri, 27 Nov 2026 23:50:11 +0800
+Subject: [PATCH 2/4] Set Sonoma playback defaults and keep HDR outside the SDR
+ frame generator
+
+---
+ gui/include/settings.h         | 20 ++++++++++++++++++--
+ gui/src/main.cpp               | 13 +++++++++----
+ gui/src/qml/SettingsDialog.qml | 21 +++++++--------------
+ gui/src/qmlbackend.cpp         |  3 ++-
+ gui/src/qmlmainwindow.cpp      | 10 ++++++----
+ 5 files changed, 42 insertions(+), 25 deletions(-)
+
+diff --git a/gui/include/settings.h b/gui/include/settings.h
+index 928b6431..0318b5ce 100644
+--- a/gui/include/settings.h
++++ b/gui/include/settings.h
+@@ -260,7 +260,15 @@ class Settings : public QObject
+ 		void SetLogVerbose(bool enabled)		{ settings.setValue("settings/log_verbose", enabled); }
+ 		bool GetLogSanitize() const            { return settings.value("settings/log_sanitize", true).toBool(); }
+ 		void SetLogSanitize(bool enabled)      { settings.setValue("settings/log_sanitize", enabled); }
+-		bool GetVSyncEnabled() const           { return settings.value("settings/vsync", false).toBool(); }
++		bool GetVSyncEnabled() const
++		{
++#ifdef CHIAKI_SONOMA_BUILD
++			constexpr bool default_vsync = true;
++#else
++			constexpr bool default_vsync = false;
++#endif
++			return settings.value("settings/vsync", default_vsync).toBool();
++		}
+ 		void SetVSyncEnabled(bool enabled)     { settings.setValue("settings/vsync", enabled); }
+ 		uint32_t GetLogLevelMask();
+ 
+@@ -529,7 +537,15 @@ class Settings : public QObject
+ 		int GetFrameGenBufferMs() const { return qBound(0, settings.value("settings/framegen_buffer_ms", 0).toInt(), 50); }
+ 		void SetFrameGenBufferMs(int ms) { settings.setValue("settings/framegen_buffer_ms", qBound(0, ms, 50)); }
+ 		// Optical flow quality: 0 = high (slow), 1 = balanced (medium), 2 = fast.
+-		int GetFrameGenQuality() const { return qBound(0, settings.value("settings/framegen_quality", 0).toInt(), 2); }
++		int GetFrameGenQuality() const
++		{
++#ifdef CHIAKI_SONOMA_BUILD
++			constexpr int default_quality = 2; // Fast on Apple Silicon
++#else
++			constexpr int default_quality = 0;
++#endif
++			return qBound(0, settings.value("settings/framegen_quality", default_quality).toInt(), 2);
++		}
+ 		void SetFrameGenQuality(int quality) { settings.setValue("settings/framegen_quality", qBound(0, quality, 2)); }
+ 		void SetPlaceboFrameMixer(PlaceboFrameMixer frame_mixer);
+ 
+diff --git a/gui/src/main.cpp b/gui/src/main.cpp
+index c07d3cbf..e2bc8a3c 100644
+--- a/gui/src/main.cpp
++++ b/gui/src/main.cpp
+@@ -93,8 +93,13 @@ int real_main(int argc, char *argv[])
+ 	// The Vulkan loader also reads Homebrew's driver folder, so with Homebrew's molten-vk installed
+ 	// the app loaded a second MoltenVK beside its own and listed every GPU twice. Use only the
+ 	// bundled one. Setting any of these variables yourself keeps your choice.
+-	const QString moltenvk_icd = QFileInfo(QString::fromLocal8Bit(argv[0])).canonicalPath()
+-		+ "/../Resources/vulkan/icd.d/MoltenVK_icd.json";
++	const QString executable_dir = QFileInfo(QString::fromLocal8Bit(argv[0])).canonicalPath();
++	const QString moltenvk_icd = executable_dir + "/../Resources/vulkan/icd.d/MoltenVK_icd.json";
++#ifdef CHIAKI_SONOMA_BUILD
++	const QFileInfo bundled_vk_loader(executable_dir + "/../Frameworks/libvulkan.1.dylib");
++	if (bundled_vk_loader.exists() && !qEnvironmentVariableIsSet("QT_VULKAN_LIB"))
++		qputenv("QT_VULKAN_LIB", bundled_vk_loader.canonicalFilePath().toUtf8());
++#endif
+ 	if(QFileInfo::exists(moltenvk_icd) && !qEnvironmentVariableIsSet("VK_DRIVER_FILES")
+ 		&& !qEnvironmentVariableIsSet("VK_ICD_FILENAMES") && !qEnvironmentVariableIsSet("VK_LOADER_DRIVERS_SELECT")
+ 		&& !qEnvironmentVariableIsSet("VK_LOADER_DRIVERS_DISABLE"))
+@@ -137,7 +142,7 @@ int real_main(int argc, char *argv[])
+ 		return 1;
+ 	}
+ 
+-    SDL_SetHint(SDL_HINT_APP_NAME, "chiaki-ng");
++    SDL_SetHint(SDL_HINT_APP_NAME, QGuiApplication::applicationDisplayName().toUtf8().constData());
+ 
+ 	if(SDL_Init(SDL_INIT_AUDIO) < 0)
+ 	{
+@@ -212,7 +217,7 @@ int real_main(int argc, char *argv[])
+ 		settings.SetCurrentProfile(parser.value(profile_option));
+ 	Settings alt_settings(parser.isSet(profile_option) ? "" : settings.GetCurrentProfile());
+ 	if(!settings.GetCurrentProfile().isEmpty())
+-		QGuiApplication::setApplicationDisplayName(QString("chiaki-ng:%1").arg(settings.GetCurrentProfile()));
++		QGuiApplication::setApplicationDisplayName(QGuiApplication::applicationDisplayName() + ":" + settings.GetCurrentProfile());
+ 	bool use_alt_settings = false;
+ 	if(!parser.isSet(profile_option))
+ 		use_alt_settings = true;
+diff --git a/gui/src/qml/SettingsDialog.qml b/gui/src/qml/SettingsDialog.qml
+index 5c02b3dd..66d4f5ed 100644
+--- a/gui/src/qml/SettingsDialog.qml
++++ b/gui/src/qml/SettingsDialog.qml
+@@ -1016,8 +1016,7 @@ DialogView {
+                             horizontalAlignment: Text.AlignHCenter
+                             wrapMode: Text.WordWrap
+                             opacity: 0.8
+-                            text: qsTr("Turns a 30 fps stream into 60 fps by generating a frame between each pair of frames. Made for games locked to 30 fps, such as GTA VI. Uses the optical flow engine on NVIDIA RTX GPUs and a compute shader on other GPUs, including Apple Silicon Macs. While it is on, the stream is requested at 30 fps even if 60 is selected.
+-Buffer: keep 0 ms. Raise it to 4–8 ms only if motion stutters on an unstable connection (e.g. weak Wi-Fi); every ms adds the same amount of latency.")
++                            text: qsTr("Generates intermediate frames for 30 fps SDR streams. Requires Vulkan and Direct Mapping. HDR plays at the configured stream frame rate. A larger buffer can smooth unstable connections at the cost of latency.")
+                         }
+                     }
+ 
+@@ -1032,12 +1031,6 @@ Buffer: keep 0 ms. Raise it to 4–8 ms only if motion stutters on an unstable c
+                         checked: Chiaki.settings.frameGenEnabled
+                         onToggled: {
+                             Chiaki.settings.frameGenEnabled = checked;
+-                            if (checked) {
+-                                Chiaki.settings.fpsLocalPS4 = 30;
+-                                Chiaki.settings.fpsRemotePS4 = 30;
+-                                Chiaki.settings.fpsLocalPS5 = 30;
+-                                Chiaki.settings.fpsRemotePS5 = 30;
+-                            }
+                             if (Chiaki.settings.restartApplication())
+                                 Qt.quit();
+                         }
+@@ -1409,9 +1402,9 @@ Buffer: keep 0 ms. Raise it to 4–8 ms only if motion stutters on an unstable c
+                         id: fpsLocalPS5
+                         Layout.preferredWidth: 400
+                         model: [qsTr("30 fps"), qsTr("60 fps (Default)")]
+-                        enabled: !dialog.frameGenForces30
+-                        displayText: dialog.frameGenForces30 ? qsTr("30 fps (Frame Generation → 60)") : currentText
+-                        currentIndex: dialog.frameGenForces30 ? 0 : (Chiaki.settings.fpsLocalPS5 / 30) - 1
++                        enabled: !(dialog.frameGenForces30 && Chiaki.settings.codecLocalPS5 !== 2)
++                        displayText: (dialog.frameGenForces30 && Chiaki.settings.codecLocalPS5 !== 2) ? qsTr("30 fps (Frame Generation → 60)") : currentText
++                        currentIndex: (dialog.frameGenForces30 && Chiaki.settings.codecLocalPS5 !== 2) ? 0 : (Chiaki.settings.fpsLocalPS5 / 30) - 1
+                         onActivated: (index) => Chiaki.settings.fpsLocalPS5 = (index + 1) * 30
+                         visible: selectedConsole == SettingsDialog.Console.PS5
+                         KeyNavigation.up: resolutionLocalPS5
+@@ -1429,9 +1422,9 @@ Buffer: keep 0 ms. Raise it to 4–8 ms only if motion stutters on an unstable c
+                         id: fpsRemotePS5
+                         Layout.preferredWidth: 400
+                         model: [qsTr("30 fps"), qsTr("60 fps (Default)")]
+-                        enabled: !dialog.frameGenForces30
+-                        displayText: dialog.frameGenForces30 ? qsTr("30 fps (Frame Generation → 60)") : currentText
+-                        currentIndex: dialog.frameGenForces30 ? 0 : (Chiaki.settings.fpsRemotePS5 / 30) - 1
++                        enabled: !((dialog.frameGenForces30 && Chiaki.settings.codecRemotePS5 !== 2) && Chiaki.settings.codecLocalPS5 !== 2)
++                        displayText: ((dialog.frameGenForces30 && Chiaki.settings.codecRemotePS5 !== 2) && Chiaki.settings.codecLocalPS5 !== 2) ? qsTr("30 fps (Frame Generation → 60)") : currentText
++                        currentIndex: ((dialog.frameGenForces30 && Chiaki.settings.codecRemotePS5 !== 2) && Chiaki.settings.codecLocalPS5 !== 2) ? 0 : (Chiaki.settings.fpsRemotePS5 / 30) - 1
+                         onActivated: (index) => Chiaki.settings.fpsRemotePS5 = (index + 1) * 30
+                         visible: selectedConsole == SettingsDialog.Console.PS5
+                         KeyNavigation.up: resolutionRemotePS5
+diff --git a/gui/src/qmlbackend.cpp b/gui/src/qmlbackend.cpp
+index e1c55ead..0ad691f2 100644
+--- a/gui/src/qmlbackend.cpp
++++ b/gui/src/qmlbackend.cpp
+@@ -973,7 +973,8 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
+     // Frame generation turns 30 fps into 60: ask the console for 30 fps so a
+     // 60 fps setting does not clash with it (the stored setting is unchanged;
+     // the bitrate stays, so each frame gets more bits).
+-    if (window->frameGenAvailable() && session_info.video_profile.max_fps > 30) {
++    if (window->frameGenAvailable() && !chiaki_codec_is_hdr(session_info.video_profile.codec)
++        && session_info.video_profile.max_fps > 30) {
+         qCInfo(chiakiGui) << "Frame generation on: requesting 30 fps instead of"
+                           << session_info.video_profile.max_fps;
+         session_info.video_profile.max_fps = 30;
+diff --git a/gui/src/qmlmainwindow.cpp b/gui/src/qmlmainwindow.cpp
+index df51e194..158ce304 100644
+--- a/gui/src/qmlmainwindow.cpp
++++ b/gui/src/qmlmainwindow.cpp
+@@ -7203,12 +7203,14 @@ void QmlMainWindow::render()
+         bool fg_advanced = false;
+         if (incoming) {
+             // Frame generation for zero-copy Vulkan frames, and for software
+-            // NV12/P010 frames (macOS: VideoToolbox frames transferred to
++            // SDR NV12 frames (macOS: VideoToolbox frames transferred to
+             // memory). Software frames go to their own texture set from
+             // fg_sw_tex instead of the shared placebo_tex, so they can be queued.
+-            const bool fg_vulkan = frame_interp && incoming->format == AV_PIX_FMT_VULKAN;
+-            const bool fg_sw = frame_interp && !incoming->hw_frames_ctx &&
+-                (incoming->format == AV_PIX_FMT_NV12 || incoming->format == AV_PIX_FMT_P010LE);
++            const bool is_hdr = incoming->color_trc == AVCOL_TRC_SMPTE2084
++                || incoming->color_trc == AVCOL_TRC_ARIB_STD_B67;
++            const bool fg_vulkan = frame_interp && !is_hdr && incoming->format == AV_PIX_FMT_VULKAN;
++            const bool fg_sw = frame_interp && !is_hdr && !incoming->hw_frames_ctx
++                && incoming->format == AV_PIX_FMT_NV12;
+             const bool fg_frame = fg_vulkan || fg_sw;
+             if (!fg_frame && (fg_shown.num_planes > 0 || !fg_queue.empty() || fg_has_pending_real))
+                 fgReset();
+-- 
+2.39.3 (Apple Git-146)
+

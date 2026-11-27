@@ -1,0 +1,105 @@
+From 82bf69fbafe335bf766cc02f86b08db1b122eba8 Mon Sep 17 00:00:00 2001
+From: Chiaki Sonoma Development <chiaki-sonoma@localhost>
+Date: Fri, 27 Nov 2026 23:38:44 +0800
+Subject: [PATCH 1/4] Add an isolated arm64 Sonoma build profile
+
+---
+ CMakeLists.txt            | 16 +++++++++++++++-
+ gui/CMakeLists.txt        |  8 ++++++++
+ gui/src/main.cpp          |  9 ++++++++-
+ gui/src/qmlmainwindow.cpp |  3 ++-
+ 4 files changed, 33 insertions(+), 3 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 70d81a7e..0d133654 100755
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1,6 +1,15 @@
+ 
+ cmake_minimum_required(VERSION 3.10)
+ 
++option(CHIAKI_SONOMA_BUILD "Use the independent macOS Sonoma product identity" OFF)
++if(CHIAKI_SONOMA_BUILD)
++    if(NOT CMAKE_HOST_APPLE)
++        message(FATAL_ERROR "The Sonoma build requires a macOS host")
++    endif()
++    set(CMAKE_OSX_DEPLOYMENT_TARGET "14.0" CACHE STRING "Minimum macOS deployment version")
++    set(CMAKE_OSX_ARCHITECTURES "arm64" CACHE STRING "macOS build architectures")
++endif()
++
+ project(chiaki)
+ 
+ # Like option(), but the value can also be AUTO
+@@ -55,7 +64,12 @@ include(CPack)
+ 
+ set(CHIAKI_IS_SWITCH ${NSWITCH})
+ 
+-if(APPLE)
++if(CHIAKI_SONOMA_BUILD)
++	if(NOT APPLE OR NOT CMAKE_OSX_ARCHITECTURES STREQUAL "arm64" OR
++	   NOT CMAKE_OSX_DEPLOYMENT_TARGET VERSION_EQUAL "14.0")
++		message(FATAL_ERROR "The Sonoma build requires macOS arm64 with a 14.0 deployment target")
++	endif()
++elseif(APPLE)
+ 	if(CMAKE_HOST_SYSTEM_PROCESSOR STREQUAL "arm64")
+ 		# The app bundles Homebrew's libraries, which are built for the macOS they were installed on,
+ 		# so the app can't run on anything older than the build machine's macOS; say so in Info.plist
+diff --git a/gui/CMakeLists.txt b/gui/CMakeLists.txt
+index 385b5a4e..da0d29a7 100755
+--- a/gui/CMakeLists.txt
++++ b/gui/CMakeLists.txt
+@@ -157,6 +157,14 @@ set_target_properties(chiaki PROPERTIES
+ 		MACOSX_BUNDLE_ICON_FILE chiaking.icns
+ 		RESOURCE "${RESOURCE_FILES}")
+ 
++if(CHIAKI_SONOMA_BUILD)
++    target_compile_definitions(chiaki PRIVATE CHIAKI_SONOMA_BUILD)
++    set_target_properties(chiaki PROPERTIES
++        OUTPUT_NAME "Chiaki-ng-FrameGen-Sonoma"
++        MACOSX_BUNDLE_BUNDLE_NAME "Chiaki-ng FrameGen Sonoma"
++        MACOSX_BUNDLE_GUI_IDENTIFIER "local.chiaki.sonoma-framegen")
++endif()
++
+ install(TARGETS chiaki
+ 		RUNTIME DESTINATION bin
+ 		BUNDLE DESTINATION bin)
+diff --git a/gui/src/main.cpp b/gui/src/main.cpp
+index 2081f3e9..c07d3cbf 100644
+--- a/gui/src/main.cpp
++++ b/gui/src/main.cpp
+@@ -74,10 +74,17 @@ int real_main(int argc, char *argv[])
+ 	qRegisterMetaType<ChiakiRegistEventType>();
+ 	qRegisterMetaType<ChiakiLogLevel>();
+ 
++#ifdef CHIAKI_SONOMA_BUILD
++	QGuiApplication::setOrganizationName("ChiakiFrameGenSonoma");
++	QGuiApplication::setOrganizationDomain("local.chiaki.sonoma-framegen");
++	QGuiApplication::setApplicationName("ChiakiFrameGenSonoma");
++	QGuiApplication::setApplicationDisplayName("Chiaki-ng FrameGen Sonoma");
++#else
+ 	QGuiApplication::setOrganizationName("Chiaki");
+ 	QGuiApplication::setApplicationName("Chiaki");
+-	QGuiApplication::setApplicationVersion(CHIAKI_VERSION);
+ 	QGuiApplication::setApplicationDisplayName("chiaki-ng");
++#endif
++	QGuiApplication::setApplicationVersion(CHIAKI_VERSION);
+ #if defined(Q_OS_MACOS)
+ 	// Use a plain CAMetalLayer for Vulkan windows. Qt's own layer presents in step with each
+ 	// live resize, but our swapchain presents from the render thread, so every resize step
+diff --git a/gui/src/qmlmainwindow.cpp b/gui/src/qmlmainwindow.cpp
+index 1eed2928..df51e194 100644
+--- a/gui/src/qmlmainwindow.cpp
++++ b/gui/src/qmlmainwindow.cpp
+@@ -2441,7 +2441,8 @@ static QString shader_cache_path()
+ 
+ static const char *render_params_path()
+ {
+-    static QString path = QStandardPaths::writableLocation(QStandardPaths::ConfigLocation) + "/Chiaki/pl_render_params.conf";
++    static QString path = QStandardPaths::writableLocation(QStandardPaths::ConfigLocation) + "/"
++        + QCoreApplication::applicationName() + "/pl_render_params.conf";
+     return qPrintable(path);
+ }
+ 
+-- 
+2.39.3 (Apple Git-146)
+

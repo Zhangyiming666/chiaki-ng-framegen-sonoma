@@ -1,0 +1,197 @@
+From 8edb84bd48fd59f69b537373aef31a659360efb0 Mon Sep 17 00:00:00 2001
+From: Chiaki Sonoma Development <chiaki-sonoma@localhost>
+Date: Fri, 27 Nov 2026 23:52:21 +0800
+Subject: [PATCH 4/4] Add a timed offline probe for the real Vulkan
+ presentation path
+
+---
+ gui/include/qmlmainwindow.h |  3 ++
+ gui/src/main.cpp            | 50 +++++++++++++++++++++++
+ gui/src/qmlmainwindow.cpp   | 81 ++++++++++++++++++++++++++++++++++++-
+ 3 files changed, 133 insertions(+), 1 deletion(-)
+
+diff --git a/gui/include/qmlmainwindow.h b/gui/include/qmlmainwindow.h
+index fffc4cd2..de229f70 100644
+--- a/gui/include/qmlmainwindow.h
++++ b/gui/include/qmlmainwindow.h
+@@ -175,6 +175,9 @@ public slots:
+     void show();
+     void presentFrame(ChiakiFfmpegFrame frame, int32_t frames_lost, qint64 decoder_delivery_us = 0);
+ 
++#ifdef CHIAKI_SONOMA_BUILD
++    void startOfflineFrameProbe(int width, int height, int seconds);
++#endif
+     AVBufferRef *vulkanHwDeviceCtx();
+ 
+ signals:
+diff --git a/gui/src/main.cpp b/gui/src/main.cpp
+index e2bc8a3c..a86b925a 100644
+--- a/gui/src/main.cpp
++++ b/gui/src/main.cpp
+@@ -39,6 +39,8 @@ int main(int argc, char *argv[]) { return real_main(argc, argv); }
+ #endif
+ 
+ #include <QCommandLineParser>
++#include <QDir>
++#include <QSettings>
+ #include <QMap>
+ #include <QSurfaceFormat>
+ 
+@@ -208,7 +210,55 @@ int real_main(int argc, char *argv[])
+ 	QCommandLineOption opengl_option("opengl", "Switch the renderer to OpenGL from now on, for systems where Vulkan shows a blank window or crashes (switch back under Settings > Video > Renderer Backend).");
+ 	parser.addOption(opengl_option);
+ 
++#ifdef CHIAKI_SONOMA_BUILD
++	const QCommandLineOption offline_probe("offline-probe",
++		"Present a synthetic SDR sequence without a console. Set CHIAKI_PROBE_SETTINGS to a scratch directory.",
++		"720p-fast|1080p-fast|1080p-balanced|1080p-off");
++	const QCommandLineOption probe_seconds("offline-seconds", "Offline probe duration (15–60 seconds).",
++		"seconds", "25");
++	parser.addOption(offline_probe);
++	parser.addOption(probe_seconds);
++#endif
++
+ 	parser.process(app);
++
++#ifdef CHIAKI_SONOMA_BUILD
++	if (parser.isSet(offline_probe)) {
++		const QString mode = parser.value(offline_probe);
++		const QString scratch = qEnvironmentVariable("CHIAKI_PROBE_SETTINGS");
++		const int seconds = parser.value(probe_seconds).toInt();
++		const bool small = mode == "720p-fast";
++		const bool disabled = mode == "1080p-off";
++		const bool balanced = mode == "1080p-balanced";
++		if ((!small && !disabled && !balanced && mode != "1080p-fast")
++		    || !QDir::isAbsolutePath(scratch) || !QFileInfo(scratch).isDir()
++		    || seconds < 15 || seconds > 60) {
++			qCritical("Invalid offline probe mode, duration or scratch settings directory.");
++			return 2;
++		}
++		QSettings::setDefaultFormat(QSettings::IniFormat);
++		QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, scratch);
++		QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, scratch);
++		Settings probe_settings;
++		probe_settings.SetDiscoveryEnabled(false);
++		probe_settings.SetRenderBackend(RenderBackend::Vulkan);
++		probe_settings.SetVulkanStartupPending(false);
++		probe_settings.SetVSyncEnabled(true);
++		probe_settings.SetDirectFrameMapping(true);
++		probe_settings.SetFrameGenEnabled(!disabled);
++		probe_settings.SetFrameGenQuality(balanced ? 1 : 2);
++		probe_settings.SetFrameGenBufferMs(0);
++		QmlMainWindow window(&probe_settings);
++		if (window.runtimeRendererBackend() != static_cast<int>(RenderBackend::Vulkan)
++		    || (!disabled && !window.frameGenAvailable())) {
++			qCritical("Offline probe could not initialize Vulkan and frame generation.");
++			return 3;
++		}
++		window.show();
++		window.startOfflineFrameProbe(small ? 1280 : 1920, small ? 720 : 1080, seconds);
++		return app.exec();
++	}
++#endif
+ 	QStringList args = parser.positionalArguments();
+ 
+ 	Settings settings(parser.isSet(profile_option) ? parser.value(profile_option) : QString());
+diff --git a/gui/src/qmlmainwindow.cpp b/gui/src/qmlmainwindow.cpp
+index 5f0bcf03..bfad569e 100644
+--- a/gui/src/qmlmainwindow.cpp
++++ b/gui/src/qmlmainwindow.cpp
+@@ -177,7 +177,7 @@ public:
+         packetLossRow = makeRow(tr("packet loss"), QColor(QStringLiteral("#ef9a9a")), titleFont, valueFont, packetLossValue);
+         droppedFramesRow = makeRow(tr("dropped frames"), QColor(QStringLiteral("#ef9a9a")), titleFont, valueFont, droppedFramesValue);
+         lostFramesRow = makeRow(tr("lost frames"), QColor(QStringLiteral("#ef9a9a")), titleFont, valueFont, lostFramesValue);
+-        fgFpsRow = makeRow(tr("output fps"), QColor(QStringLiteral("#a5d6a7")), titleFont, valueFont, fgFpsValue);
++        fgFpsRow = makeRow(tr("scheduled fps"), QColor(QStringLiteral("#a5d6a7")), titleFont, valueFont, fgFpsValue);
+         fgGeneratedRow = makeRow(tr("generated frames"), QColor(QStringLiteral("#a5d6a7")), titleFont, valueFont, fgGeneratedValue);
+ 
+         outer->addWidget(panel, 0, Qt::AlignRight | Qt::AlignVCenter);
+@@ -3473,6 +3473,85 @@ void QmlMainWindow::presentFrame(ChiakiFfmpegFrame frame, int32_t frames_lost, q
+     }
+ }
+ 
++#ifdef CHIAKI_SONOMA_BUILD
++void QmlMainWindow::startOfflineFrameProbe(int width, int height, int seconds)
++{
++    setStreamMaxFPS(30);
++    setVideoPreset(VideoPreset::Fast);
++    noteLoadingTransitionComplete();
++    stream_session_active.storeRelease(1);
++    auto *timer = new QTimer(this);
++    timer->setSingleShot(true);
++    timer->setTimerType(Qt::PreciseTimer);
++    QElapsedTimer clock;
++    clock.start();
++    connect(timer, &QTimer::timeout, this,
++        [this, timer, clock, width, height, seconds, index = qint64{0}, sent = 0]() mutable {
++            constexpr qint64 second_ns = 1000000000;
++            const qint64 now_ns = clock.nsecsElapsed();
++            if (now_ns >= seconds * second_ns) {
++                qInfo().nospace() << "[offline-probe] input_frames=" << sent
++                    << " elapsed_s=" << now_ns / double(second_ns)
++                    << " scheduled_fps=" << frameGenOutputFps() << " generated_fps=" << frameGenMidFps()
++                    << " generated_total=" << frameGenGeneratedFrames()
++                    << " refresh_hz=" << (screen() ? screen()->refreshRate() : 0.0);
++                stream_session_active.storeRelease(0);
++                QCoreApplication::exit(0);
++                return;
++            }
++
++            // Omit one source slot and mark the next frame recovered every 300 frames.
++            const bool dropped = index % 300 == 150;
++            if (!dropped) {
++                AVFrame *frame = av_frame_alloc();
++                if (!frame) {
++                    QCoreApplication::exit(4);
++                    return;
++                }
++                frame->width = width;
++                frame->height = height;
++                frame->format = AV_PIX_FMT_NV12;
++                frame->color_range = AVCOL_RANGE_MPEG;
++                frame->colorspace = AVCOL_SPC_BT709;
++                frame->color_primaries = AVCOL_PRI_BT709;
++                frame->color_trc = AVCOL_TRC_BT709;
++                if (av_frame_get_buffer(frame, 32) < 0) {
++                    av_frame_free(&frame);
++                    QCoreApplication::exit(4);
++                    return;
++                }
++                // A textured pan with periodic cuts and consecutive identical frames.
++                const int phase = static_cast<int>(index % 120);
++                const int shift = (phase - (phase % 20 == 1 ? 1 : 0)) * 6;
++                const int inversion = static_cast<int>(index / 120) % 2;
++                for (int y = 0; y < height; ++y) {
++                    auto *line = frame->data[0] + y * frame->linesize[0];
++                    for (int x = 0; x < width; ++x) {
++                        const unsigned sx = x + 720 - shift;
++                        const unsigned luma = 40 + 95 * ((sx / 13 + y / 17) % 2)
++                            + ((53 * (sx % 71) ^ 29 * (y % 61)) & 63);
++                        line[x] = inversion ? 230 - luma : luma;
++                    }
++                }
++                for (int y = 0; y < height / 2; ++y)
++                    memset(frame->data[1] + y * frame->linesize[1], 128, width);
++                ChiakiFfmpegFrame sample = {};
++                sample.frame = frame;
++                sample.pts = index / 30.0;
++                sample.duration = 1.0 / 30.0;
++                sample.recovered = index % 300 == 151;
++                presentFrame(sample, sample.recovered ? 1 : 0);
++                ++sent;
++            }
++            ++index;
++            const qint64 next_ns = index * second_ns / 30;
++            const qint64 wait_ns = qMax<qint64>(0, next_ns - clock.nsecsElapsed());
++            timer->start(static_cast<int>((wait_ns + 500000) / 1000000));
++        });
++    timer->start(0);
++}
++#endif
++
+ void QmlMainWindow::setStreamMaxFPS(unsigned int max_fps)
+ {
+     const double interval_ms = max_fps > 0 ? 1000.0 / max_fps : 16.6667;
+-- 
+2.39.3 (Apple Git-146)
+

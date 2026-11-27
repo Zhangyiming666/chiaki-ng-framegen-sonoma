@@ -1,0 +1,8 @@
+/build/
+/dependencies/
+/dist/
+/downloads/
+/upstream/
+/framegen-fork/
+__pycache__/
+.DS_Store

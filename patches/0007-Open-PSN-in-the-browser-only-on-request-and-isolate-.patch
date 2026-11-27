@@ -1,0 +1,248 @@
+From 80cadb7a701df62e2a0e539f1071f7183263957e Mon Sep 17 00:00:00 2001
+From: Chiaki Sonoma Development <chiaki-sonoma@localhost>
+Date: Sat, 28 Nov 2026 00:08:44 +0800
+Subject: [PATCH 7/7] Open PSN in the browser only on request and isolate probe
+ settings
+
+---
+ gui/include/settings.h         |  3 ++-
+ gui/src/main.cpp               |  3 +--
+ gui/src/qml/PSNLoginDialog.qml | 47 +++++++++++++++++++++++-----------
+ gui/src/qml/PSNTokenDialog.qml | 47 +++++++++++++++++++++++-----------
+ gui/src/settings.cpp           |  8 +++---
+ 5 files changed, 71 insertions(+), 37 deletions(-)
+
+diff --git a/gui/include/settings.h b/gui/include/settings.h
+index 0318b5ce..1a511bd5 100644
+--- a/gui/include/settings.h
++++ b/gui/include/settings.h
+@@ -228,7 +228,8 @@ class Settings : public QObject
+ 		void SaveProfiles();
+ 
+ 	public:
+-		explicit Settings(const QString &conf, QObject *parent = nullptr);
++		explicit Settings(const QString &conf, QObject *parent = nullptr,
++		                  QSettings::Format format = QSettings::NativeFormat);
+ 
+ 		void ExportSettings(QString filepath);
+ 		void ImportSettings(QString filepath);
+diff --git a/gui/src/main.cpp b/gui/src/main.cpp
+index 95ab634c..84ded972 100644
+--- a/gui/src/main.cpp
++++ b/gui/src/main.cpp
+@@ -236,10 +236,9 @@ int real_main(int argc, char *argv[])
+ 			qCritical("Invalid offline probe mode, duration or scratch settings directory.");
+ 			return 2;
+ 		}
+-		QSettings::setDefaultFormat(QSettings::IniFormat);
+ 		QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, scratch);
+ 		QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, scratch);
+-		Settings probe_settings{QString{}};
++		Settings probe_settings{QString{}, nullptr, QSettings::IniFormat};
+ 		probe_settings.SetDiscoveryEnabled(false);
+ 		probe_settings.SetRenderBackend(RenderBackend::Vulkan);
+ 		probe_settings.SetVulkanStartupPending(false);
+diff --git a/gui/src/qml/PSNLoginDialog.qml b/gui/src/qml/PSNLoginDialog.qml
+index 50a70008..94fcbf73 100644
+--- a/gui/src/qml/PSNLoginDialog.qml
++++ b/gui/src/qml/PSNLoginDialog.qml
+@@ -27,7 +27,9 @@ DialogView {
+         {
+             nativeLoginForm.visible = true;
+             nativeLoginForm.forceActiveFocus(Qt.TabFocusReason);
+-            if(Qt.platform.os == "linux" || Qt.platform.os == "osx")
++            if (Qt.platform.os === "osx")
++                showBrowserForm();
++            else if (Qt.platform.os === "linux")
+                 extBrowserButton.clicked();
+         }
+         else
+@@ -38,6 +40,23 @@ DialogView {
+             Qt.inputMethod.show();
+         }
+     }
++    function showBrowserForm() {
++        nativeLoginForm.visible = false;
++        psnLoginToolbar.visible = false;
++        nativeErrorGrid.visible = false;
++        webView.visible = false;
++        loginForm.visible = true;
++        dialog.buttonVisible = true;
++        openBrowser.forceActiveFocus(Qt.TabFocusReason);
++    }
++    function openBrowserAndCopyUrl() {
++        psnurl = Chiaki.openPsnLink();
++        if (psnurl) {
++            openurl.selectAll();
++            openurl.copy();
++        }
++        pasteUrl.forceActiveFocus(Qt.TabFocusReason);
++    }
+     function close() {
+         if(webView.web)
+         {
+@@ -112,7 +131,7 @@ DialogView {
+                         Layout.preferredWidth: 300
+                         from: 0
+                         to: 100
+-                        value: webView.web.loadProgress
++                        value: webView.web ? webView.web.loadProgress : 0
+                         Material.roundedScale: Material.SmallScale
+                         focusPolicy: Qt.NoFocus
+                     }
+@@ -135,19 +154,8 @@ DialogView {
+                         focusPolicy: Qt.NoFocus
+                         text: "Use external browser"
+                         onClicked: {
+-                            nativeLoginForm.visible = false;
+-                            psnLoginToolbar.visible = false;
+-                            nativeErrorGrid.visible = false;
+-                            webView.visible = false;
+-                            loginForm.visible = true;
+-                            dialog.buttonVisible = true;
+-                            psnurl = Chiaki.openPsnLink();
+-                            if(psnurl)
+-                            {
+-                                openurl.selectAll();
+-                                openurl.copy();
+-                            }
+-                            pasteUrl.forceActiveFocus(Qt.TabFocusReason);
++                            showBrowserForm();
++                            openBrowserAndCopyUrl();
+                         }
+                     }
+                 }
+@@ -233,6 +241,8 @@ DialogView {
+                     rightMargin: 10
+                 }
+                 Component.onCompleted: {
++                    if (Qt.platform.os === "osx")
++                        return;
+                     try {
+                         web = Qt.createQmlObject("
+                         import QtWebEngine
+@@ -297,6 +307,13 @@ DialogView {
+                 visible: false
+             }
+ 
++            C.Button {
++                id: openBrowser
++                Layout.columnSpan: 2
++                text: qsTr("Open PSN in Browser")
++                onClicked: dialog.openBrowserAndCopyUrl()
++            }
++
+             Label {
+                 text: qsTr("Open Web Browser with copied URL")
+                 visible: psnurl
+diff --git a/gui/src/qml/PSNTokenDialog.qml b/gui/src/qml/PSNTokenDialog.qml
+index fd46d840..174ec1d6 100644
+--- a/gui/src/qml/PSNTokenDialog.qml
++++ b/gui/src/qml/PSNTokenDialog.qml
+@@ -39,9 +39,28 @@ DialogView {
+         Chiaki.settings.remotePlayAsk = true;
+         nativeTokenForm.visible = true;
+         nativeTokenForm.forceActiveFocus(Qt.TabFocusReason);
+-        if(Qt.platform.os == "linux" || Qt.platform.os == "osx")
++        if (Qt.platform.os === "osx")
++            showBrowserForm();
++        else if (Qt.platform.os === "linux")
+             extBrowserButton.clicked();
+     }
++    function showBrowserForm() {
++        nativeTokenForm.visible = false;
++        psnTokenToolbar.visible = false;
++        nativeErrorGrid.visible = false;
++        webView.visible = false;
++        linkgrid.visible = true;
++        dialog.buttonVisible = true;
++        openBrowser.forceActiveFocus(Qt.TabFocusReason);
++    }
++    function openBrowserAndCopyUrl() {
++        psnurl = Chiaki.openPsnLink();
++        if (psnurl) {
++            openurl.selectAll();
++            openurl.copy();
++        }
++        pasteUrl.forceActiveFocus(Qt.TabFocusReason);
++    }
+     function close() {
+         if(webView.web)
+         {
+@@ -116,7 +135,7 @@ DialogView {
+                         Layout.preferredWidth: 300
+                         from: 0
+                         to: 100
+-                        value: webView.web.loadProgress
++                        value: webView.web ? webView.web.loadProgress : 0
+                         Material.roundedScale: Material.SmallScale
+                         focusPolicy: Qt.NoFocus
+                     }
+@@ -139,19 +158,8 @@ DialogView {
+                         focusPolicy: Qt.NoFocus
+                         text: "Use external browser"
+                         onClicked: {
+-                            nativeTokenForm.visible = false;
+-                            psnTokenToolbar.visible = false;
+-                            nativeErrorGrid.visible = false;
+-                            webView.visible = false;
+-                            linkgrid.visible = true;
+-                            dialog.buttonVisible = true;
+-                            psnurl = Chiaki.openPsnLink();
+-                            if(psnurl)
+-                            {
+-                                openurl.selectAll();
+-                                openurl.copy();
+-                            }
+-                            pasteUrl.forceActiveFocus(Qt.TabFocusReason);
++                            showBrowserForm();
++                            openBrowserAndCopyUrl();
+                         }
+                     }
+                 }
+@@ -238,6 +246,8 @@ DialogView {
+                 }
+                 property bool started: false
+                 Component.onCompleted: {
++                    if (Qt.platform.os === "osx")
++                        return;
+                     try {
+                         web = Qt.createQmlObject("
+                         import QtWebEngine
+@@ -302,6 +312,13 @@ DialogView {
+             rowSpacing: 10
+             columnSpacing: 20
+ 
++            C.Button {
++                id: openBrowser
++                Layout.columnSpan: 2
++                text: qsTr("Open PSN in Browser")
++                onClicked: dialog.openBrowserAndCopyUrl()
++            }
++
+             Label {
+                 text: qsTr("Open Web Browser with copied URL")
+                 visible: psnurl
+diff --git a/gui/src/settings.cpp b/gui/src/settings.cpp
+index 8b5b9490..edc1c44e 100644
+--- a/gui/src/settings.cpp
++++ b/gui/src/settings.cpp
+@@ -262,11 +262,11 @@ static void MigrateControllerMappings(QSettings *settings)
+ 	settings->endArray();
+ }
+ 
+-Settings::Settings(const QString &conf, QObject *parent) : QObject(parent),
++Settings::Settings(const QString &conf, QObject *parent, QSettings::Format format) : QObject(parent),
+ 	time_format("yyyy-MM-dd HH:mm:ss t"),
+-	settings(QCoreApplication::organizationName(), conf.isEmpty() ? QCoreApplication::applicationName() : QStringLiteral("%1-%2").arg(QCoreApplication::applicationName(), conf)),
+-	default_settings(QCoreApplication::organizationName(), QCoreApplication::applicationName()),
+-	placebo_settings(QCoreApplication::organizationName(), QStringLiteral("pl_render_params"))
++	settings(format, QSettings::UserScope, QCoreApplication::organizationName(), conf.isEmpty() ? QCoreApplication::applicationName() : QStringLiteral("%1-%2").arg(QCoreApplication::applicationName(), conf)),
++	default_settings(format, QSettings::UserScope, QCoreApplication::organizationName(), QCoreApplication::applicationName()),
++	placebo_settings(format, QSettings::UserScope, QCoreApplication::organizationName(), QStringLiteral("pl_render_params"))
+ {
+ 	settings.setFallbacksEnabled(false);
+ 	MigrateSettings(&settings);
+-- 
+2.39.3 (Apple Git-146)
+

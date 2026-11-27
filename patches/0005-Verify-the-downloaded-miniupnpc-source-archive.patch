@@ -1,0 +1,24 @@
+From d8b313a20a050bd94a9fa44f72cc1c887bb44f40 Mon Sep 17 00:00:00 2001
+From: Chiaki Sonoma Development <chiaki-sonoma@localhost>
+Date: Fri, 27 Nov 2026 23:54:39 +0800
+Subject: [PATCH 5/5] Verify the downloaded miniupnpc source archive
+
+---
+ cmake/MiniupnpcExternalProject.cmake | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/cmake/MiniupnpcExternalProject.cmake b/cmake/MiniupnpcExternalProject.cmake
+index 20d94dea..cb18b9e3 100644
+--- a/cmake/MiniupnpcExternalProject.cmake
++++ b/cmake/MiniupnpcExternalProject.cmake
+@@ -9,6 +9,7 @@ set(UPNPC_NO_INSTALL ON CACHE BOOL "" FORCE)
+ 
+ FetchContent_Declare(miniupnpc
+ 	URL https://github.com/miniupnp/miniupnp/archive/refs/tags/miniupnpc_2_2_8.tar.gz
++	URL_HASH SHA256=3d0d49f761f09c1321ceb663d1b008825361d7bd242640c60ae467e82642502a
+ 	SOURCE_SUBDIR miniupnpc
+ )
+ FetchContent_MakeAvailable(miniupnpc)
+-- 
+2.39.3 (Apple Git-146)
+

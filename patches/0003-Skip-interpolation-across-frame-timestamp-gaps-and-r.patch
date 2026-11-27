@@ -1,0 +1,156 @@
+From 47570e0d12234686137dd5725cb11cd98e5f54d8 Mon Sep 17 00:00:00 2001
+From: Chiaki Sonoma Development <chiaki-sonoma@localhost>
+Date: Fri, 27 Nov 2026 23:50:55 +0800
+Subject: [PATCH 3/4] Skip interpolation across frame timestamp gaps and
+ recovery
+
+---
+ gui/include/qmlmainwindow.h | 18 +++++++++++++++---
+ gui/src/qmlmainwindow.cpp   | 29 +++++++++++++++++++++++------
+ 2 files changed, 38 insertions(+), 9 deletions(-)
+
+diff --git a/gui/include/qmlmainwindow.h b/gui/include/qmlmainwindow.h
+index 6056b5ba..fffc4cd2 100644
+--- a/gui/include/qmlmainwindow.h
++++ b/gui/include/qmlmainwindow.h
+@@ -309,12 +309,20 @@ private:
+     // deadline the mid frame (shown real frame -> this frame) is displayed,
+     // half an interval later the frame itself.
+     FrameInterpolator *frame_interp = nullptr;
+-    struct FgQueued { struct pl_frame frame; qint64 due_us; qint64 in_us; };
++    struct FgQueued {
++        struct pl_frame frame;
++        qint64 due_us;
++        qint64 in_us;
++        double pts;
++        bool recovered;
++    };
+     std::deque<FgQueued> fg_queue;
+     struct pl_frame fg_shown = {};        // last real frame displayed (interpolation source)
+     struct pl_frame fg_pending_real = {}; // frame whose mid is on screen, real still due
+     bool fg_has_pending_real = false;
+     qint64 fg_pending_real_in_us = 0;
++    double fg_pending_real_pts = 0.0;
++    double fg_shown_pts = 0.0;
+     qint64 fg_real_due_us = 0;
+     bool fg_showing_mid = false;
+     qint64 fg_last_due_us = 0;
+@@ -350,11 +358,15 @@ private:
+     int fg_sw_slot = 0;
+     void fgUpdateOverlayStats(qint64 now_us);
+     void fgReset();
+-    void fgPushFrame(const struct pl_frame &frame, qint64 now_us, qint64 in_us);
++    void fgPushFrame(const struct pl_frame &frame, qint64 now_us, qint64 in_us,
++                     double pts, bool recovered);
+     // Measurement (Direct Mapping path, FG on and off): latency from decoded
+     // frame handoff to present, and spacing of presents that show a new image.
+     void measPresented(qint64 present_us, bool deferred);
+-    qint64 direct_pending_in_us = 0;   // handoff time of direct_pending_frame (direct_frame_mutex)
++    // Updated along with direct_pending_frame under direct_frame_mutex.
++    qint64 direct_pending_in_us = 0;
++    double direct_pending_pts = 0.0;
++    bool direct_pending_recovered = false;
+     qint64 meas_new_in_us = 0;         // handoff time of a real frame newly on screen, not yet presented
+     bool meas_new_image = false;       // displayed image changed since the last present
+     qint64 meas_last_image_us = 0;
+diff --git a/gui/src/qmlmainwindow.cpp b/gui/src/qmlmainwindow.cpp
+index 158ce304..5f0bcf03 100644
+--- a/gui/src/qmlmainwindow.cpp
++++ b/gui/src/qmlmainwindow.cpp
+@@ -3062,6 +3062,8 @@ void QmlMainWindow::presentFrame(ChiakiFfmpegFrame frame, int32_t frames_lost, q
+                 dropped_frames_current.fetchAndAddRelaxed(1);
+             }
+             direct_pending_frame = frame.frame;
++            direct_pending_pts = frame.pts;
++            direct_pending_recovered = frame.recovered;
+             direct_pending_in_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
+         }
+         if (!startup_warmup_frame_active)
+@@ -6589,7 +6591,8 @@ void QmlMainWindow::fgUpdateOverlayStats(qint64 now_us)
+     emit frameGenStatsChanged(); // queued to the stats overlay on the GUI thread
+ }
+ 
+-void QmlMainWindow::fgPushFrame(const struct pl_frame &frame, qint64 now_us, qint64 in_us)
++void QmlMainWindow::fgPushFrame(const struct pl_frame &frame, qint64 now_us, qint64 in_us,
++                                double pts, bool recovered)
+ {
+     if (fg_last_frame_us > 0) {
+         const double dt_ms = (now_us - fg_last_frame_us) / 1000.0;
+@@ -6621,7 +6624,7 @@ void QmlMainWindow::fgPushFrame(const struct pl_frame &frame, qint64 now_us, qin
+         fg_queue.pop_front();
+         fg_stat_skipped++;
+     }
+-    fg_queue.push_back({frame, due, in_us});
++    fg_queue.push_back({frame, due, in_us, pts, recovered});
+     fg_last_due_us = due;
+ }
+ 
+@@ -6640,6 +6643,7 @@ bool QmlMainWindow::fgProcessDue(qint64 now_us)
+                 break;
+             pl_unmap_avframe(placeboGpu(), &fg_shown);
+             fg_shown = fg_pending_real;
++            fg_shown_pts = fg_pending_real_pts;
+             fg_pending_real = {};
+             fg_has_pending_real = false;
+             fg_showing_mid = false;
+@@ -6665,13 +6669,20 @@ bool QmlMainWindow::fgProcessDue(qint64 now_us)
+         if (now_us - next.due_us > half_us)
+             fg_stat_late++;
+         const struct pl_frame *a = fg_shown.num_planes > 0 ? &fg_shown : nullptr;
+-        // Still interpolate when draining (keeps the interpolator's history
+-        // in step), but show the real frame now instead of mid + real.
+         const bool drain = fg_drain && a;
+-        if (frame_interp && frame_interp->interpolate(a, &next.frame) && !drain) {
++        const double stream_ms = stream_configured_frame_interval_ms > 0.0
++            ? stream_configured_frame_interval_ms : 33.333;
++        const double pts_delta_ms = (next.pts - fg_shown_pts) * 1000.0;
++        const bool discontinuity = next.recovered || (a &&
++            (!std::isfinite(pts_delta_ms) || pts_delta_ms <= 0.0 || pts_delta_ms > stream_ms * 1.65));
++        // Re-prime luma with the incoming real frame after recovery, a PTS gap,
++        // or a FIFO drain. There is no usable midpoint for the skipped slot.
++        const struct pl_frame *previous = drain || discontinuity ? nullptr : a;
++        if (frame_interp && frame_interp->interpolate(previous, &next.frame)) {
+             fg_shown_due_us = next.due_us;
+             fg_pending_real = next.frame;
+             fg_pending_real_in_us = next.in_us;
++            fg_pending_real_pts = next.pts;
+             fg_has_pending_real = true;
+             meas_new_image = true;
+             fg_real_due_us = qMax(next.due_us, now_us) + half_us;
+@@ -6691,6 +6702,7 @@ bool QmlMainWindow::fgProcessDue(qint64 now_us)
+             fg_shown_due_us = next.due_us;
+             pl_unmap_avframe(placeboGpu(), &fg_shown);
+             fg_shown = next.frame;
++            fg_shown_pts = next.pts;
+             fg_showing_mid = false;
+             meas_new_in_us = next.in_us;
+             meas_new_image = true;
+@@ -7187,11 +7199,15 @@ void QmlMainWindow::render()
+     if (bypass_frame_queue) {
+         AVFrame *incoming = nullptr;
+         qint64 incoming_in_us = 0;
++        double incoming_pts = 0.0;
++        bool incoming_recovered = false;
+         bool reset_direct_frame = false;
+         {
+             QMutexLocker locker(&direct_frame_mutex);
+             std::swap(incoming, direct_pending_frame);
+             incoming_in_us = direct_pending_in_us;
++            incoming_pts = direct_pending_pts;
++            incoming_recovered = direct_pending_recovered;
+             reset_direct_frame = direct_frame_reset.fetchAndStoreRelaxed(0) != 0;
+         }
+         if (reset_direct_frame) {
+@@ -7237,7 +7253,8 @@ void QmlMainWindow::render()
+             } else if (fg_frame) {
+                 pl_unmap_avframe(placeboGpu(), &direct_frame);
+                 direct_frame = {};
+-                fgPushFrame(mapped, static_cast<qint64>(chiaki_time_now_monotonic_us()), incoming_in_us);
++                fgPushFrame(mapped, static_cast<qint64>(chiaki_time_now_monotonic_us()),
++                            incoming_in_us, incoming_pts, incoming_recovered);
+             } else {
+                 direct_frame = mapped;
+                 meas_new_in_us = incoming_in_us;
+-- 
+2.39.3 (Apple Git-146)
+
