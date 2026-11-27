@@ -16,4 +16,28 @@ static_assert(realIsDue(113000, due, 1000, true));
 static_assert(realIsDue(115666, due, 1000, false));
 static_assert(!canStart(120000, due, defaultComputeBudget));
 
-int main() {}
+#include "framegensourcerate.h"
+static_assert(FrameGenSourceRate::generated(30, 60, true) == 1);
+static_assert(FrameGenSourceRate::generated(30, 120, true) == 3);
+static_assert(FrameGenSourceRate::generated(30, 120, false) == 1);
+static_assert(FrameGenSourceRate::generated(60, 60, true) == 0);
+static_assert(FrameGenSourceRate::generated(60, 120, true) == 1);
+
+
+#include <cassert>
+int main()
+{
+    FrameGenSourceRate source;
+    source.reset(60);
+    // Only every second transport frame counts when its neighbor is identical.
+    for (int serial = 0; serial < 64; serial += 2)
+        source.uniqueFrame(serial / 60.0);
+    assert(source.rate() == 30);
+    // Transition to a native 60 FPS game and allow the window to turn over.
+    for (int serial = 64; serial < 96; ++serial)
+        source.uniqueFrame(serial / 60.0);
+    assert(source.rate() == 60);
+    // One delayed/dropped frame does not flip the stable cadence.
+    source.uniqueFrame(98.0 / 60);
+    assert(source.rate() == 60);
+}

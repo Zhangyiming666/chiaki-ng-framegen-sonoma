@@ -24,7 +24,7 @@ done
 deps="$root/dependencies/env"
 local_prefix="$root/dependencies/sonoma"
 headers="$root/dependencies/libplacebo/3rdparty/Vulkan-Headers/include"
-client_build="${CHIAKI_CLIENT_BUILD:-build/p25-client}"
+client_build="${CHIAKI_CLIENT_BUILD:-build/hdr120-client}"
 xcrun --sdk macosx clang++ -std=gnu++17 -O2 -arch arm64 -mmacosx-version-min=14.0 \
     -I"$local_prefix/include" -I"$headers" -I"$deps/include" tests/stage2-hdr-map.cpp \
     "$client_build/gui/libplacebo-libav-impl.a" \

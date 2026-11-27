@@ -1,0 +1,1454 @@
+From 96697e7e83f918be2e07d1207d603e5862f3e4e4 Mon Sep 17 00:00:00 2001
+From: Chiaki Sonoma Development <chiaki-sonoma@localhost>
+Date: Sat, 28 Nov 2026 01:13:39 +0800
+Subject: [PATCH] Synthesize HDR10 and multiple phases with adaptive source
+ cadence on Sonoma
+
+---
+ gui/CMakeLists.txt               |   4 +-
+ gui/include/framegensourcerate.h |  57 ++++++
+ gui/include/frameinterpolator.h  |  20 +-
+ gui/include/qmlmainwindow.h      |  29 ++-
+ gui/include/qmlsettings.h        |   7 +
+ gui/include/settings.h           |   5 +
+ gui/src/frameinterpolator.cpp    | 231 ++++++++++++++++++----
+ gui/src/main.cpp                 |  21 +-
+ gui/src/qml/SettingsDialog.qml   |  53 ++---
+ gui/src/qmlbackend.cpp           |   9 -
+ gui/src/qmlmainwindow.cpp        | 324 +++++++++++++++++++++++++------
+ gui/src/qmlsettings.cpp          |  29 +++
+ 12 files changed, 634 insertions(+), 155 deletions(-)
+ create mode 100644 gui/include/framegensourcerate.h
+
+diff --git a/gui/CMakeLists.txt b/gui/CMakeLists.txt
+index 95b4e43c..217f7e03 100755
+--- a/gui/CMakeLists.txt
++++ b/gui/CMakeLists.txt
+@@ -161,8 +161,8 @@ if(CHIAKI_SONOMA_BUILD)
+     target_compile_definitions(chiaki PRIVATE CHIAKI_SONOMA_BUILD)
+     set_target_properties(chiaki PROPERTIES
+         OUTPUT_NAME "Chiaki-ng-FrameGen-Sonoma"
+-        MACOSX_BUNDLE_BUNDLE_NAME "Chiaki-ng FrameGen Sonoma P2.5"
+-        MACOSX_BUNDLE_GUI_IDENTIFIER "local.chiaki.sonoma-framegen-p25")
++        MACOSX_BUNDLE_BUNDLE_NAME "Chiaki-ng FrameGen Sonoma HDR 120"
++        MACOSX_BUNDLE_GUI_IDENTIFIER "local.chiaki.sonoma-framegen-hdr120")
+ endif()
+ 
+ install(TARGETS chiaki
+diff --git a/gui/include/framegensourcerate.h b/gui/include/framegensourcerate.h
+new file mode 100644
+index 00000000..a7840278
+--- /dev/null
++++ b/gui/include/framegensourcerate.h
+@@ -0,0 +1,57 @@
++// SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
++#pragma once
++
++#include <array>
++#include <cmath>
++#include <cstddef>
++
++class FrameGenSourceRate {
++public:
++    int rate() const { return effectiveRate; }
++
++    void reset(int streamRate)
++    {
++        *this = FrameGenSourceRate{};
++        effectiveRate = streamRate >= 50 ? 60 : 30;
++    }
++
++    void uniqueFrame(double pts)
++    {
++        const double delta = pts - previous;
++        previous = pts;
++        if (!std::isfinite(delta) || delta < 0.010 || delta > 0.080) {
++            count = index = 0;
++            sum = 0.0;
++            return;
++        }
++        if (count == durations.size())
++            sum -= durations[index];
++        else
++            ++count;
++        durations[index] = delta;
++        sum += delta;
++        index = (index + 1) % durations.size();
++        if (count < durations.size())
++            return;
++        const double observed = count / sum;
++        if (observed > 51.0)
++            effectiveRate = 60;
++        else if (observed < 42.0)
++            effectiveRate = 30;
++    }
++
++    static constexpr int generated(int source, int target, bool fourX)
++    {
++        if (source >= target)
++            return 0;
++        return source == 30 && target == 120 && fourX ? 3 : 1;
++    }
++
++private:
++    std::array<double, 24> durations{};
++    std::size_t count = 0;
++    std::size_t index = 0;
++    double sum = 0.0;
++    double previous = -1.0;
++    int effectiveRate = 30;
++};
+diff --git a/gui/include/frameinterpolator.h b/gui/include/frameinterpolator.h
+index 9ce0f770..ef92c941 100644
+--- a/gui/include/frameinterpolator.h
++++ b/gui/include/frameinterpolator.h
+@@ -38,12 +38,14 @@ public:
+     // (mapped) by the caller and must stay mapped while midFrame() is in use
+     // and until the next call. Returns true if a mid frame between `a` and `b`
+     // was produced (see midFrame()).
+-    bool interpolate(const struct pl_frame *a, const struct pl_frame *b);
++    bool interpolate(const struct pl_frame *a, const struct pl_frame *b, int count = 1);
++    static bool supportsHdr(const struct pl_frame &frame);
++    int generatedCount() const { return generated_count; }
+ 
+     // Forget history (stream reset / frame mapping restarted).
+     void reset() { has_prev_luma = false; }
+ 
+-    const struct pl_frame *midFrame() const { return &mid; }
++    const struct pl_frame *midFrame(int index = 0) const { return &mid[index]; }
+ 
+     // Counters for logging / stats.
+     uint64_t producedFrames() const { return produced; }
+@@ -81,13 +83,15 @@ private:
+     bool ensureEngineResources(int perf_level);
+     bool ensureComputeFlowResources();
+     bool runPyramid(int cur_slot);
+-    bool runComputeFlow(int cur_slot);
++    bool runComputeFlow(int cur_slot, bool multi_phase);
+     int quality = 0;
+     bool ensureResources(const struct pl_frame *frame);
+     void destroyResources();
+     bool runLuma(const struct pl_frame *frame, int slot);
+     bool runOpticalFlow(int cur_slot);
+-    bool runInterpolation(const struct pl_frame *a, const struct pl_frame *b);
++    bool runInterpolation(const struct pl_frame *a, const struct pl_frame *b, int count);
++    bool synthesize(const struct pl_frame *a, const struct pl_frame *b, int output, float phase);
++    bool ensureOutput(const struct pl_frame *frame, int output);
+     void pollTimers();
+     void pollQuality();
+     static constexpr int kStatsRing = 4;
+@@ -160,12 +164,16 @@ private:
+     pl_tex motion = nullptr;      // per-block motion for the mid frame (rgba16f)
+     pl_tex motion_smooth = nullptr; // vector-median filtered motion
+     pl_tex frame_stats = nullptr;   // 1x1: fraction of unreliable blocks
+-    pl_tex out_planes[2] = {};    // mid frame planes (Y, UV)
++    pl_tex out_planes[3][2] = {};
++    bool hdr_output = false;
++    int generated_count = 0;
++    uint64_t timing_pairs = 0, timing_outputs = 0;
++    int timing_max_outputs = 1;    // mid frame planes (Y, UV)
+     bool resources_ok = false;
+ 
+     bool has_prev_luma = false;
+     int prev_slot = 0;
+-    struct pl_frame mid = {};
++    struct pl_frame mid[3] = {};
+ 
+     uint64_t produced = 0;
+     uint64_t failed = 0;
+diff --git a/gui/include/qmlmainwindow.h b/gui/include/qmlmainwindow.h
+index a9b1b32f..f968b88b 100644
+--- a/gui/include/qmlmainwindow.h
++++ b/gui/include/qmlmainwindow.h
+@@ -1,4 +1,5 @@
+ #pragma once
++#include "framegensourcerate.h"
+ 
+ #include "streamsession.h"
+ #include "settings.h"
+@@ -133,6 +134,11 @@ public:
+     // Frame generation stats (updated once per second by the render thread).
+     bool frameGenAvailable() const { return frame_interp != nullptr; }
+     double frameGenOutputFps() const { return fg_output_fps.load(std::memory_order_acquire); }
++    double frameGenInputFps() const { return fg_input_fps.load(); }
++    double frameGenUniqueFps() const { return fg_unique_fps.load(); }
++    double frameGenPresentedFps() const { return fg_presented_fps.load(); }
++    bool streamHdrInput() const { return fg_hdr_input.load(); }
++    bool streamHdrOutput() const { return fg_hdr_output.load(); }
+     double frameGenMidFps() const { return fg_mid_fps.load(std::memory_order_acquire); }
+     quint64 frameGenGeneratedFrames() const { return fg_generated_total.load(std::memory_order_acquire); }
+     QString describePlaceboDiscardReason(qint64 now_us) const;
+@@ -176,7 +182,7 @@ public slots:
+     void presentFrame(ChiakiFfmpegFrame frame, int32_t frames_lost, qint64 decoder_delivery_us = 0);
+ 
+ #ifdef CHIAKI_SONOMA_BUILD
+-    void startOfflineFrameProbe(int width, int height, int seconds);
++    void startOfflineFrameProbe(int width, int height, int seconds, int sourceFps);
+ #endif
+     AVBufferRef *vulkanHwDeviceCtx();
+ 
+@@ -333,6 +339,25 @@ private:
+     double fg_interval_ms = 33.333;
+     int fg_buffer_us = 8000;
+     bool fg_low_latency = false;
++    int fg_target_fps = 60;
++    int fg_source_override = 0;
++    FrameGenSourceRate fg_source_rate;
++    AVFrame *fg_previous_input = nullptr;
++    int fg_output_index = 0;
++    int fg_outputs = 0;
++    int fg_fourx_cooldown = 0;
++    int fg_native60_cooldown = 0;
++    int fg_native60_overruns = 0;
++    quint64 fg_native60_fallbacks = 0;
++    qint64 fg_output_step_us = 0;
++    quint64 fg_duplicates = 0;
++    quint64 fg_input_count = 0;
++    quint64 fg_unique_count = 0;
++    quint64 fg_p4_fallbacks = 0;
++    std::atomic<double> fg_input_fps{0.0}, fg_unique_fps{0.0}, fg_presented_fps{0.0};
++    std::atomic<bool> fg_hdr_input{false}, fg_hdr_output{false};
++    qint64 fg_present_window_us = 0;
++    quint64 fg_present_window_count = 0;
+     qint64 fg_compute_budget_us = 6000;
+     quint64 fg_deadline_skips = 0;
+     size_t fg_queue_peak = 0;
+@@ -382,7 +407,7 @@ private:
+     quint64 meas_presents = 0;      // all presents in the window (new image or not)
+     quint64 fg_presents_skipped = 0; // renders without a new image not presented (VSync)
+     std::vector<float> meas_lat_ms, meas_gap_ms;
+-    bool fgProcessDue(qint64 now_us); // true when the displayed image changed
++    bool fgProcessDue(qint64 now_us, bool displayFourX); // true when the displayed image changed
+     void fgLogStats(qint64 now_us);
+     void scheduleFrameGenTick(qint64 due_us); // any thread
+     uint64_t ts_start = 0;
+diff --git a/gui/include/qmlsettings.h b/gui/include/qmlsettings.h
+index 60fd5395..bdc5a2d8 100644
+--- a/gui/include/qmlsettings.h
++++ b/gui/include/qmlsettings.h
+@@ -100,6 +100,8 @@ class QmlSettings : public QObject
+ 	Q_PROPERTY(int placeboPlaneDownscaler READ placeboPlaneDownscaler WRITE setPlaceboPlaneDownscaler NOTIFY placeboPlaneDownscalerChanged)
+ 	Q_PROPERTY(int placeboFrameMixer READ placeboFrameMixer WRITE setPlaceboFrameMixer NOTIFY placeboFrameMixerChanged)
+ 	Q_PROPERTY(bool directFrameMapping READ directFrameMapping WRITE setDirectFrameMapping NOTIFY directFrameMappingChanged)
++	Q_PROPERTY(int frameGenTarget READ frameGenTarget WRITE setFrameGenTarget NOTIFY frameGenEnabledChanged)
++	Q_PROPERTY(int frameGenSource READ frameGenSource WRITE setFrameGenSource NOTIFY frameGenSourceChanged)
+ 	Q_PROPERTY(bool frameGenEnabled READ frameGenEnabled WRITE setFrameGenEnabled NOTIFY frameGenEnabledChanged)
+ 	Q_PROPERTY(bool frameGenLowLatency READ frameGenLowLatency WRITE setFrameGenLowLatency NOTIFY frameGenLowLatencyChanged)
+ 	Q_PROPERTY(int frameGenBufferMs READ frameGenBufferMs WRITE setFrameGenBufferMs NOTIFY frameGenBufferMsChanged)
+@@ -351,6 +353,10 @@ public:
+     int placeboFrameMixer() const;
+     bool directFrameMapping() const;
+     void setDirectFrameMapping(bool enabled);
++    int frameGenTarget() const;
++    void setFrameGenTarget(int fps);
++    int frameGenSource() const;
++    void setFrameGenSource(int fps);
+     bool frameGenEnabled() const;
+     void setFrameGenEnabled(bool enabled);
+     bool frameGenLowLatency() const;
+@@ -716,6 +722,7 @@ signals:
+     void placeboPlaneDownscalerChanged();
+     void placeboFrameMixerChanged();
+     void directFrameMappingChanged();
++    void frameGenSourceChanged();
+     void frameGenEnabledChanged();
+     void frameGenLowLatencyChanged();
+     void frameGenBufferMsChanged();
+diff --git a/gui/include/settings.h b/gui/include/settings.h
+index c2e56a65..782c9d59 100644
+--- a/gui/include/settings.h
++++ b/gui/include/settings.h
+@@ -532,6 +532,11 @@ class Settings : public QObject
+ 
+ 		// Frame generation (30 -> 60 fps optical flow interpolation, Vulkan + direct mapping only).
+ 		// Read when the Vulkan device is created, so changing it needs a restart.
++		int GetFrameGenTarget() const { return settings.value("settings/framegen_target", 60).toInt() == 120 ? 120 : 60; }
++		void SetFrameGenTarget(int fps) { settings.setValue("settings/framegen_target", fps == 120 ? 120 : 60); }
++		int GetFrameGenSource() const { const int fps = settings.value("settings/framegen_source", 0).toInt(); return fps == 30 || fps == 60 ? fps : 0; }
++		void SetFrameGenSource(int fps) { settings.setValue("settings/framegen_source", fps); }
++
+ 		bool GetFrameGenLowLatency() const { return settings.value("settings/framegen_low_latency", false).toBool(); }
+ 		void SetFrameGenLowLatency(bool enabled) { settings.setValue("settings/framegen_low_latency", enabled); }
+ 
+diff --git a/gui/src/frameinterpolator.cpp b/gui/src/frameinterpolator.cpp
+index 7eb2f561..2be0e816 100644
+--- a/gui/src/frameinterpolator.cpp
++++ b/gui/src/frameinterpolator.cpp
+@@ -162,6 +162,18 @@ const char *kFlowBody = R"(
+             if (c < best_c) { best_c = c; best = v; }
+         }
+     }
++#if FG_MULTI_PHASE
++    // The stride-two lattice skips +/-1 at the origin. A periodic image
++    // can win at a distant alias before the local refinement ever sees the
++    // short vector. Always compare the near-origin odd positions as well.
++    for (int dy = -1; dy <= 1; ++dy) {
++        for (int dx = -1; dx <= 1; ++dx) {
++            ivec2 v = ivec2(dx, dy);
++            float c = fg_cost(base, v) + fg_lambda * length(vec2(v));
++            if (c < best_c) { best_c = c; best = v; }
++        }
++    }
++#endif
+     ivec2 coarse = best;
+     for (int dy = -1; dy <= 1; dy++) {
+         for (int dx = -1; dx <= 1; dx++) {
+@@ -192,12 +204,25 @@ const char *kFlowBody = R"(
+         }
+     }
+ #else
++    // At quarter resolution, re-check short motions without relying on
++    // a heavily downsampled parent. This keeps repetitive edges from
++    // accepting an extra period of motion that a midpoint can conceal.
++#if FG_SCALE == 4 && FG_MULTI_PHASE
++    for (int dy = -4; dy <= 4; ++dy) {
++        for (int dx = -4; dx <= 4; ++dx) {
++            ivec2 v = ivec2(dx, dy);
++            float c = fg_cost(base, v) + fg_lambda * length(vec2(v));
++            if (c < best_c) { best_c = c; best = v; }
++        }
++    }
++#endif
+     ivec2 pgs = textureSize(parent_flow, 0);
+     for (int dy = -1; dy <= 1; dy++) {
+         for (int dx = -1; dx <= 1; dx++) {
+             ivec2 pg = clamp(g / 2 + ivec2(dx, dy), ivec2(0), pgs - 1);
+             ivec2 v = ivec2(round(texelFetch(parent_flow, pg, 0).xy * 2.0));
+-            float c = fg_cost(base, v) + ((dx == 0 && dy == 0) ? 0.0 : fg_lambda);
++            float c = fg_cost(base, v) + ((dx == 0 && dy == 0) ? 0.0 : fg_lambda)
++                    + (FG_MULTI_PHASE != 0 ? 0.0004 * length(vec2(v)) : 0.0);
+             if (c < best_c) { best_c = c; best = v; }
+         }
+     }
+@@ -385,15 +410,15 @@ vec4 pick_motion(vec2 x, vec2 inv)
+ 
+     vec2 best = mb.xy;
+     float best_pe = pixel_err(x, mb.xy, inv);
+-    float best_e = best_pe + 0.5 * mb.z;
++    float best_e = best_pe + (1.0 - phase) * mb.z;
+     float pe, e;
+     // The smooth (bilinear) motion wins unless a single block's motion is
+     // clearly better; hard switches between blocks cause staircase edges.
+     best_e -= 0.015;
+-    pe = pixel_err(x, m00.xy, inv); e = pe + 0.5 * m00.z; if (e < best_e) { best_e = e; best_pe = pe; best = m00.xy; }
+-    pe = pixel_err(x, m10.xy, inv); e = pe + 0.5 * m10.z; if (e < best_e) { best_e = e; best_pe = pe; best = m10.xy; }
+-    pe = pixel_err(x, m01.xy, inv); e = pe + 0.5 * m01.z; if (e < best_e) { best_e = e; best_pe = pe; best = m01.xy; }
+-    pe = pixel_err(x, m11.xy, inv); e = pe + 0.5 * m11.z; if (e < best_e) { best_e = e; best_pe = pe; best = m11.xy; }
++    pe = pixel_err(x, m00.xy, inv); e = pe + (1.0 - phase) * m00.z; if (e < best_e) { best_e = e; best_pe = pe; best = m00.xy; }
++    pe = pixel_err(x, m10.xy, inv); e = pe + (1.0 - phase) * m10.z; if (e < best_e) { best_e = e; best_pe = pe; best = m10.xy; }
++    pe = pixel_err(x, m01.xy, inv); e = pe + (1.0 - phase) * m01.z; if (e < best_e) { best_e = e; best_pe = pe; best = m01.xy; }
++    pe = pixel_err(x, m11.xy, inv); e = pe + (1.0 - phase) * m11.z; if (e < best_e) { best_e = e; best_pe = pe; best = m11.xy; }
+     // Static content (HUD, minimap) must not be dragged along with the scene.
+     pe = pixel_err(x, vec2(0.0), inv);
+     if (pe < 0.004 && best_pe > 0.04)
+@@ -419,10 +444,10 @@ const char *kMidYBody = R"(
+     vec2 x = vec2(p) + 0.5;
+     vec4 me = pick_motion(x, inv);
+     vec2 m = me.xy;
+-    float a = textureLod(src_a_y, (x - 0.5 * m) * inv, 0.0).r;
+-    float b = textureLod(src_b_y, (x + 0.5 * m) * inv, 0.0).r;
++    float a = textureLod(src_a_y, (x - phase * m) * inv, 0.0).r;
++    float b = textureLod(src_b_y, (x + (1.0 - phase) * m) * inv, 0.0).r;
+     float b0 = textureLod(src_b_y, x * inv, 0.0).r;
+-    float v = mix(0.5 * (a + b), b, ghost_guard(me.z));
++    float v = mix(mix(a, b, phase), phase < 0.5 ? a : b, ghost_guard(me.z));
+     imageStore(dst_y, p, vec4(mix(v, b0, fallback_weight(me))));
+ )";
+ 
+@@ -436,13 +461,56 @@ const char *kMidUVBody = R"(
+     vec2 x = (vec2(p) + 0.5) * (vec2(textureSize(src_a_y, 0)) / vec2(imageSize(dst_uv)));
+     vec4 me = pick_motion(x, inv);
+     vec2 m = me.xy;
+-    vec2 a = textureLod(src_a_uv, (x - 0.5 * m) * inv, 0.0).rg;
+-    vec2 b = textureLod(src_b_uv, (x + 0.5 * m) * inv, 0.0).rg;
++    vec2 a = textureLod(src_a_uv, (x - phase * m) * inv, 0.0).rg;
++    vec2 b = textureLod(src_b_uv, (x + (1.0 - phase) * m) * inv, 0.0).rg;
+     vec2 b0 = textureLod(src_b_uv, x * inv, 0.0).rg;
+-    vec2 v = mix(0.5 * (a + b), b, ghost_guard(me.z));
++    vec2 v = mix(mix(a, b, phase), phase < 0.5 ? a : b, ghost_guard(me.z));
+     imageStore(dst_uv, p, vec4(mix(v, b0, fallback_weight(me)), 0.0, 1.0));
+ )";
+ 
++
++const char *kHdrHeader = R"(
++    // P010 is stored in the high ten bits of a normalized 16-bit texture.
++    vec3 pq_rgb(float y, vec2 uv, float full_range)
++    {
++        vec3 code = vec3(y, uv) * (65535.0 / 64.0);
++        float l = full_range > 0.5 ? code.r / 1023.0 : (code.r - 64.0) / 876.0;
++        vec2 c = (code.gb - 512.0) / (full_range > 0.5 ? 1023.0 : 896.0);
++        float r = l + 1.4746 * c.y;
++        float b = l + 1.8814 * c.x;
++        float g = (l - 0.2627 * r - 0.0593 * b) / 0.6780;
++        return clamp(vec3(r, g, b), 0.0, 1.0);
++    }
++    vec3 pq_to_linear(vec3 pq)
++    {
++        vec3 p = pow(pq, vec3(1.0 / 78.84375));
++        return pow(max(p - 0.8359375, 0.0) / max(18.8515625 - 18.6875 * p, 1e-6),
++                   vec3(1.0 / 0.1593017578125));
++    }
++    vec3 linear_to_pq(vec3 rgb)
++    {
++        vec3 p = pow(clamp(rgb, 0.0, 1.0), vec3(0.1593017578125));
++        return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), vec3(78.84375));
++    }
++)";
++
++const char *kMidHdrBody = R"(
++    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
++    if (any(greaterThanEqual(p, imageSize(dst_rgb))))
++        return;
++    vec2 inv = 1.0 / vec2(textureSize(src_a_y, 0));
++    vec2 x = vec2(p) + 0.5;
++    vec4 motion = pick_motion(x, inv);
++    vec2 pa = (x - phase * motion.xy) * inv;
++    vec2 pb = (x + (1.0 - phase) * motion.xy) * inv;
++    vec3 a = pq_to_linear(pq_rgb(textureLod(src_a_y, pa, 0.0).r,
++                                 textureLod(src_a_uv, pa + chroma_a * inv, 0.0).rg, full_a));
++    vec3 b = pq_to_linear(pq_rgb(textureLod(src_b_y, pb, 0.0).r,
++                                 textureLod(src_b_uv, pb + chroma_b * inv, 0.0).rg, full_b));
++    vec3 light = mix(mix(a, b, phase), phase < 0.5 ? a : b, ghost_guard(motion.z));
++    imageStore(dst_rgb, p, vec4(linear_to_pq(light), 1.0));
++)";
++
+ struct pl_shader_desc sampled(const char *name, pl_tex tex, bool linear)
+ {
+     struct pl_shader_desc d = {};
+@@ -766,8 +834,9 @@ void FrameInterpolator::destroyResources()
+         stats_pending[i] = false;
+     }
+     stats_readable = false;
+-    pl_tex_destroy(gpu, &out_planes[0]);
+-    pl_tex_destroy(gpu, &out_planes[1]);
++    for (auto &output : out_planes)
++        for (auto &plane : output)
++            pl_tex_destroy(gpu, &plane);
+     width = height = grid_w = grid_h = 0;
+     plane_fmt[0] = plane_fmt[1] = nullptr;
+     resources_ok = false;
+@@ -914,6 +983,32 @@ bool FrameInterpolator::ensureComputeFlowResources()
+     return true;
+ }
+ 
++bool FrameInterpolator::supportsHdr(const struct pl_frame &frame)
++{
++    return frame.num_planes == 2 && frame.color.primaries == PL_COLOR_PRIM_BT_2020
++        && frame.color.transfer == PL_COLOR_TRC_PQ && frame.repr.sys == PL_COLOR_SYSTEM_BT_2020_NC
++        && frame.repr.bits.sample_depth == 16 && frame.repr.bits.color_depth == 10
++        && frame.repr.bits.bit_shift == 6;
++}
++
++bool FrameInterpolator::ensureOutput(const struct pl_frame *frame, int output)
++{
++    for (int plane = 0; plane < (hdr_output ? 1 : 2); ++plane) {
++        pl_tex &dest = out_planes[output][plane];
++        if (dest)
++            continue;
++        const auto src = frame->planes[plane].texture;
++        const auto format = hdr_output ? pl_find_named_fmt(gpu, "rgba16f") : src->params.format;
++        if (!format)
++            return false;
++        dest = pl_tex_create(gpu, PL_TMP(pl_tex_params, .w = src->params.w,
++            .h = src->params.h, .format = format, .sampleable = true, .storable = true));
++        if (!dest)
++            return false;
++    }
++    return true;
++}
++
+ bool FrameInterpolator::ensureResources(const struct pl_frame *frame)
+ {
+     if (frame->num_planes != 2 || !frame->planes[0].texture || !frame->planes[1].texture)
+@@ -921,11 +1016,12 @@ bool FrameInterpolator::ensureResources(const struct pl_frame *frame)
+ 
+     pl_tex y = frame->planes[0].texture;
+     pl_tex uv = frame->planes[1].texture;
+-    if (resources_ok && y->params.w == width && y->params.h == height &&
++    if (resources_ok && hdr_output == supportsHdr(*frame) && y->params.w == width && y->params.h == height &&
+         y->params.format == plane_fmt[0] && uv->params.format == plane_fmt[1])
+         return true;
+ 
+     destroyResources();
++    hdr_output = supportsHdr(*frame);
+     width = y->params.w;
+     height = y->params.h;
+     grid_w = (width + kGrid - 1) / kGrid;
+@@ -965,13 +1061,7 @@ bool FrameInterpolator::ensureResources(const struct pl_frame *frame)
+             .size = 65536, .host_readable = true));
+         stats_pending[i] = false;
+     }
+-    for (int i = 0; i < 2; i++) {
+-        pl_tex src = frame->planes[i].texture;
+-        out_planes[i] = pl_tex_create(gpu, PL_TMP(pl_tex_params,
+-            .w = src->params.w, .h = src->params.h, .format = src->params.format,
+-            .sampleable = true, .storable = true));
+-    }
+-    if (!motion || !motion_smooth || !frame_stats || !out_planes[0] || !out_planes[1]) {
++    if (!motion || !motion_smooth || !frame_stats || !ensureOutput(frame, 0)) {
+         FG_WARN << "failed to create shader textures (format "
+                 << (plane_fmt[0] ? plane_fmt[0]->name : "?") << "/"
+                 << (plane_fmt[1] ? plane_fmt[1]->name : "?") << ")";
+@@ -1051,13 +1141,14 @@ bool FrameInterpolator::runPyramid(int cur_slot)
+     return true;
+ }
+ 
+-bool FrameInterpolator::runComputeFlow(int cur_slot)
++bool FrameInterpolator::runComputeFlow(int cur_slot, bool multi_phase)
+ {
+     const int prev = 1 - cur_slot;
+     auto level_tex = [&](int slot, int l) { return l == 0 ? luma[slot].tex : pyr[slot][l]; };
+     // dir 0 -> flow_fwd: blocks of B (new) searched in A
+     // dir 1 -> flow_bwd: blocks of A searched in B
+     for (int l = num_levels; l >= 0; l--) {
++        const auto header = std::string(multi_phase ? "#define FG_MULTI_PHASE 1\n" : "#define FG_MULTI_PHASE 0\n") + flow_hdr[l];
+         for (int dir = 0; dir < 2; dir++) {
+             const int src_slot = dir == 0 ? cur_slot : prev;
+             const int ref_slot = dir == 0 ? prev : cur_slot;
+@@ -1074,7 +1165,7 @@ bool FrameInterpolator::runComputeFlow(int cur_slot)
+             descs[nd++] = storage("dst_flow", out);
+             struct pl_custom_shader cs = {};
+             cs.description = "framegen compute flow";
+-            cs.header = flow_hdr[l].c_str();
++            cs.header = header.c_str();
+             cs.body = kFlowBody;
+             cs.descriptors = descs;
+             cs.num_descriptors = nd;
+@@ -1200,7 +1291,7 @@ bool FrameInterpolator::runOpticalFlow(int cur_slot)
+     return ok;
+ }
+ 
+-bool FrameInterpolator::runInterpolation(const struct pl_frame *a, const struct pl_frame *b)
++bool FrameInterpolator::runInterpolation(const struct pl_frame *a, const struct pl_frame *b, int count)
+ {
+     const int cur = 1 - prev_slot;
+     const pl_tex la = luma[prev_slot].tex, lb = luma[cur].tex;
+@@ -1296,17 +1387,49 @@ bool FrameInterpolator::runInterpolation(const struct pl_frame *a, const struct
+         }
+     }
+ 
++    if (count == 3 && ensureOutput(b, 1) && ensureOutput(b, 2)
++        && synthesize(a, b, 0, 0.25f) && synthesize(a, b, 1, 0.5f)
++        && synthesize(a, b, 2, 0.75f)) {
++        generated_count = 3;
++        return true;
++    }
++    if (!synthesize(a, b, 0, 0.5f))
++        return false;
++    generated_count = 1;
++    return true;
++}
++
++bool FrameInterpolator::synthesize(const struct pl_frame *a, const struct pl_frame *b,
++                                   int output, float phase)
++{
++    const float full_a = a->repr.levels == PL_COLOR_LEVELS_FULL ? 1.0f : 0.0f;
++    const float full_b = b->repr.levels == PL_COLOR_LEVELS_FULL ? 1.0f : 0.0f;
++    // libplacebo stores chroma position as a luma-pixel shift of the plane.
++    const float chroma_a[] = {-a->planes[1].shift_x, -a->planes[1].shift_y};
++    const float chroma_b[] = {-b->planes[1].shift_x, -b->planes[1].shift_y};
++    const pl_shader_var variables[] = {
++        {pl_var_float("phase"), &phase, true},
++        {pl_var_float("full_a"), &full_a, true},
++        {pl_var_float("full_b"), &full_b, true},
++        {pl_var_vec2("chroma_a"), chroma_a, true},
++        {pl_var_vec2("chroma_b"), chroma_b, true},
++    };
++    const std::string hdr_header = hdr_output ? std::string(kPickHeader) + kHdrHeader : std::string();
+     // Pass 2/3: mid frame planes
+-    for (int plane = 0; plane < 2; plane++) {
++    for (int plane = 0; plane < (hdr_output ? 1 : 2); plane++) {
+         pl_shader sh = pl_dispatch_begin(dp);
+-        pl_tex dst = out_planes[plane];
++        pl_tex dst = out_planes[output][plane];
+         struct pl_shader_desc descs[7];
+         int nd = 0;
+         descs[nd++] = sampled("frame_stats", frame_stats, false);
+         descs[nd++] = sampled("src_a_y", a->planes[0].texture, true);
+         descs[nd++] = sampled("src_b_y", b->planes[0].texture, true);
+         descs[nd++] = sampled("motion", motion_smooth, false);
+-        if (plane == 0) {
++        if (hdr_output) {
++            descs[nd++] = sampled("src_a_uv", a->planes[1].texture, true);
++            descs[nd++] = sampled("src_b_uv", b->planes[1].texture, true);
++            descs[nd++] = storage("dst_rgb", dst);
++        } else if (plane == 0) {
+             descs[nd++] = storage("dst_y", dst);
+         } else {
+             descs[nd++] = sampled("src_a_uv", a->planes[1].texture, true);
+@@ -1315,8 +1438,10 @@ bool FrameInterpolator::runInterpolation(const struct pl_frame *a, const struct
+         }
+         struct pl_custom_shader cs = {};
+         cs.description = plane == 0 ? "framegen mid Y" : "framegen mid UV";
+-        cs.header = kPickHeader;
+-        cs.body = plane == 0 ? kMidYBody : kMidUVBody;
++        cs.header = hdr_output ? hdr_header.c_str() : kPickHeader;
++        cs.body = hdr_output ? kMidHdrBody : (plane == 0 ? kMidYBody : kMidUVBody);
++        cs.variables = variables;
++        cs.num_variables = hdr_output ? 5 : 1;
+         cs.descriptors = descs;
+         cs.num_descriptors = nd;
+         cs.compute = true;
+@@ -1485,13 +1610,17 @@ FrameInterpolator::GpuStats FrameInterpolator::takeGpuStats()
+     g.luma = stageStat(luma_parts, 1);
+     g.motion = stageStat(motion_parts, 3);
+     g.mid = stageStat(mid_parts, 2);
+-    g.total_avg = g.of.avg + g.luma.avg + g.motion.avg + g.mid.avg;
+-    g.total_p99_ub = g.of.p99 + g.luma.p99 + g.motion.p99 + g.mid.p99;
++    const double phases = timing_pairs ? double(timing_outputs) / timing_pairs : 1.0;
++    g.total_avg = g.of.avg + g.luma.avg + g.motion.avg + g.mid.avg * phases;
++    g.total_p99_ub = g.of.p99 + g.luma.p99 + g.motion.p99 + g.mid.p99 * timing_max_outputs;
++    timing_pairs = timing_outputs = 0;
++    timing_max_outputs = 1;
+     return g;
+ }
+ 
+-bool FrameInterpolator::interpolate(const struct pl_frame *a, const struct pl_frame *b)
++bool FrameInterpolator::interpolate(const struct pl_frame *a, const struct pl_frame *b, int count)
+ {
++    generated_count = 0;
+     pollTimers();
+     pollQuality();
+     if (!ensureResources(b)) {
+@@ -1500,7 +1629,7 @@ bool FrameInterpolator::interpolate(const struct pl_frame *a, const struct pl_fr
+         return false;
+     }
+     if (a && (a->planes[0].texture->params.w != width || a->planes[0].texture->params.h != height ||
+-              a->planes[0].texture->params.format != plane_fmt[0]))
++              a->planes[0].texture->params.format != plane_fmt[0] || supportsHdr(*a) != hdr_output))
+         a = nullptr;
+     const bool use_a = a && has_prev_luma;
+     const int slot = use_a ? 1 - prev_slot : (has_prev_luma ? 1 - prev_slot : 0);
+@@ -1515,10 +1644,10 @@ bool FrameInterpolator::interpolate(const struct pl_frame *a, const struct pl_fr
+     bool ok = b_acq && runLuma(b, slot) && (!compute_flow || runPyramid(slot));
+     const bool luma_ok = ok;
+     if (ok && use_a)
+-        ok = a_acq && (compute_flow ? runComputeFlow(slot) : runOpticalFlow(slot)) && runInterpolation(a, b);
+-    if (use_a && am->release)
++        ok = a_acq && (compute_flow ? runComputeFlow(slot, count == 3) : runOpticalFlow(slot)) && runInterpolation(a, b, count);
++    if (a_acq && am->release)
+         am->release(gpu, am);
+-    if (bm->release)
++    if (b_acq && bm->release)
+         bm->release(gpu, bm);
+ 
+     has_prev_luma = luma_ok;
+@@ -1530,12 +1659,28 @@ bool FrameInterpolator::interpolate(const struct pl_frame *a, const struct pl_fr
+         failed++;
+         return false;
+     }
+-    mid = *b;
+-    mid.planes[0].texture = out_planes[0];
+-    mid.planes[1].texture = out_planes[1];
+-    mid.acquire = nullptr;
+-    mid.release = nullptr;
+-    mid.user_data = nullptr;
++    for (int i = 0; i < generated_count; ++i) {
++        struct pl_frame &frame = mid[i];
++        frame = *b;
++        if (hdr_output) {
++            frame.repr = pl_color_repr_rgb;
++            frame.num_planes = 1;
++            frame.planes[0] = {};
++            frame.planes[0].components = 3;
++            frame.planes[0].component_mapping[0] = 0;
++            frame.planes[0].component_mapping[1] = 1;
++            frame.planes[0].component_mapping[2] = 2;
++        }
++        frame.planes[0].texture = out_planes[i][0];
++        if (!hdr_output)
++            frame.planes[1].texture = out_planes[i][1];
++        frame.acquire = nullptr;
++        frame.release = nullptr;
++        frame.user_data = nullptr;
++    }
++    timing_pairs++;
++    timing_outputs += generated_count;
++    timing_max_outputs = std::max(timing_max_outputs, generated_count);
+     produced++;
+     return true;
+ }
+diff --git a/gui/src/main.cpp b/gui/src/main.cpp
+index d6dd9247..8fe7b382 100644
+--- a/gui/src/main.cpp
++++ b/gui/src/main.cpp
+@@ -77,10 +77,10 @@ int real_main(int argc, char *argv[])
+ 	qRegisterMetaType<ChiakiLogLevel>();
+ 
+ #ifdef CHIAKI_SONOMA_BUILD
+-	QGuiApplication::setOrganizationName("ChiakiFrameGenSonomaP25");
+-	QGuiApplication::setOrganizationDomain("local.chiaki.sonoma-framegen-p25");
+-	QGuiApplication::setApplicationName("ChiakiFrameGenSonomaP25");
+-	QGuiApplication::setApplicationDisplayName("Chiaki-ng FrameGen Sonoma P2.5");
++	QGuiApplication::setOrganizationName("ChiakiFrameGenSonomaHDR120");
++	QGuiApplication::setOrganizationDomain("local.chiaki.sonoma-framegen-hdr120");
++	QGuiApplication::setApplicationName("ChiakiFrameGenSonomaHDR120");
++	QGuiApplication::setApplicationDisplayName("Chiaki-ng FrameGen Sonoma HDR 120");
+ #else
+ 	QGuiApplication::setOrganizationName("Chiaki");
+ 	QGuiApplication::setApplicationName("Chiaki");
+@@ -224,6 +224,10 @@ int real_main(int argc, char *argv[])
+ 	parser.addOption(probe_low_latency);
+ 	parser.addOption(probe_vsync);
+ 	parser.addOption(probe_buffer);
++	const QCommandLineOption probe_fps("offline-target", "Offline target FPS.", "60|120", "60");
++	const QCommandLineOption probe_source("offline-source", "Offline source FPS.", "30|60", "30");
++	parser.addOption(probe_fps);
++	parser.addOption(probe_source);
+ #endif
+ 
+ 	parser.process(app);
+@@ -236,13 +240,16 @@ int real_main(int argc, char *argv[])
+ 		bool buffer_ok = false;
+ 		const int buffer_ms = parser.value(probe_buffer).toInt(&buffer_ok);
+ 		const QString vsync = parser.value(probe_vsync);
++		const int target_fps = parser.value(probe_fps).toInt();
++		const int source_fps = parser.value(probe_source).toInt();
+ 		const bool small = mode == "720p-fast";
+ 		const bool disabled = mode == "1080p-off";
+ 		const bool balanced = mode == "1080p-balanced";
+ 		if ((!small && !disabled && !balanced && mode != "1080p-fast")
+ 		    || !QDir::isAbsolutePath(scratch) || !QFileInfo(scratch).isDir()
+ 		    || seconds < 15 || seconds > 60 || !buffer_ok || buffer_ms < 0 || buffer_ms > 50
+-		    || (vsync != "on" && vsync != "off")) {
++		    || (vsync != "on" && vsync != "off")
++		    || (target_fps != 60 && target_fps != 120) || (source_fps != 30 && source_fps != 60)) {
+ 			qCritical("Invalid offline probe mode, duration or scratch settings directory.");
+ 			return 2;
+ 		}
+@@ -255,6 +262,8 @@ int real_main(int argc, char *argv[])
+ 		probe_settings.SetVSyncEnabled(vsync == "on");
+ 		probe_settings.SetDirectFrameMapping(true);
+ 		probe_settings.SetFrameGenEnabled(!disabled);
++		probe_settings.SetFrameGenTarget(target_fps);
++		probe_settings.SetFrameGenSource(source_fps);
+ 		probe_settings.SetFrameGenQuality(balanced ? 1 : 2);
+ 		probe_settings.SetFrameGenLowLatency(parser.isSet(probe_low_latency));
+ 		probe_settings.SetFrameGenBufferMs(buffer_ms);
+@@ -265,7 +274,7 @@ int real_main(int argc, char *argv[])
+ 			return 3;
+ 		}
+ 		window.show();
+-		window.startOfflineFrameProbe(small ? 1280 : 1920, small ? 720 : 1080, seconds);
++		window.startOfflineFrameProbe(small ? 1280 : 1920, small ? 720 : 1080, seconds, source_fps);
+ 		return app.exec();
+ 	}
+ #endif
+diff --git a/gui/src/qml/SettingsDialog.qml b/gui/src/qml/SettingsDialog.qml
+index 5623ac0e..87ff4dff 100644
+--- a/gui/src/qml/SettingsDialog.qml
++++ b/gui/src/qml/SettingsDialog.qml
+@@ -15,9 +15,6 @@ DialogView {
+         PS5
+     }
+     property int selectedConsole: SettingsDialog.Console.PS5
+-    // Frame generation makes 60 fps out of a 30 fps stream: while it is on,
+-    // the stream FPS is fixed to 30.
+-    readonly property bool frameGenForces30: Chiaki.settings.frameGenEnabled && Chiaki.settings.rendererBackend == 0 && Chiaki.settings.directFrameMapping
+     property bool quitControllerMapping: true
+     id: dialog
+     title: qsTr("Settings")
+@@ -1016,7 +1013,7 @@ DialogView {
+                             horizontalAlignment: Text.AlignHCenter
+                             wrapMode: Text.WordWrap
+                             opacity: 0.8
+-                            text: qsTr("Generates intermediate frames for 30 fps SDR streams. Requires Vulkan and Direct Mapping. HDR plays at the configured stream frame rate. A larger buffer can smooth unstable connections at the cost of latency.")
++                            text: qsTr("Uses the selected target with detected or manually selected source cadence. Requires Vulkan and Direct Mapping. HDR10 generation and 120 FPS are experimental. A larger buffer can smooth unstable connections at the cost of latency.")
+                         }
+                     }
+ 
+@@ -1025,24 +1022,46 @@ DialogView {
+                         text: qsTr("Frame Generation:")
+                     }
+ 
+-                    C.CheckBox {
++                    C.ComboBox {
+                         id: frameGenCheck
++                        readonly property var values: [0, 60, 120]
++                        Layout.preferredWidth: 400
+                         enabled: Chiaki.settings.rendererBackend == 0 && Chiaki.settings.directFrameMapping
+-                        checked: Chiaki.settings.frameGenEnabled
+-                        onToggled: {
+-                            Chiaki.settings.frameGenEnabled = checked;
++                        model: [qsTr("Off"), qsTr("60 FPS"), qsTr("120 FPS (Experimental)")]
++                        currentIndex: values.indexOf(Chiaki.settings.frameGenTarget)
++                        onActivated: (index) => {
++                            if (values[index] === Chiaki.settings.frameGenTarget)
++                                return;
++                            Chiaki.settings.frameGenTarget = values[index];
+                             if (Chiaki.settings.restartApplication())
+                                 Qt.quit();
+                         }
+-                        ToolTip.visible: hovered
+-                        ToolTip.text: qsTr("Doubles a 30 fps stream to 60 fps with optical flow interpolation (NVIDIA RTX engine, compute shader on other GPUs and Macs). Needs Vulkan and Direct Mapping. Restarts the application.")
+                     }
+ 
++                    Item { }
++
+                     Label {
+                         Layout.alignment: Qt.AlignRight
+-                        text: qsTr("(Checked)")
++                        text: qsTr("Game Source Cadence:")
+                     }
+ 
++                    C.ComboBox {
++                        readonly property var values: [0, 30, 60]
++                        Layout.preferredWidth: 400
++                        enabled: frameGenCheck.enabled && Chiaki.settings.frameGenEnabled
++                        model: [qsTr("Auto"), qsTr("30 FPS"), qsTr("60 FPS")]
++                        currentIndex: values.indexOf(Chiaki.settings.frameGenSource)
++                        onActivated: (index) => {
++                            if (values[index] === Chiaki.settings.frameGenSource)
++                                return;
++                            Chiaki.settings.frameGenSource = values[index];
++                            if (Chiaki.settings.restartApplication())
++                                Qt.quit();
++                        }
++                    }
++
++                    Item { }
++
+                     Label {
+                         Layout.alignment: Qt.AlignRight
+                         text: qsTr("Frame Generation Quality:")
+@@ -1386,9 +1405,6 @@ DialogView {
+                         id: fpsLocalPS4
+                         Layout.preferredWidth: 400
+                         model: [qsTr("30 fps"), qsTr("60 fps (Default)")]
+-                        enabled: !dialog.frameGenForces30
+-                        displayText: dialog.frameGenForces30 ? qsTr("30 fps (Frame Generation → 60)") : currentText
+-                        currentIndex: dialog.frameGenForces30 ? 0 : (Chiaki.settings.fpsLocalPS4 / 30) - 1
+                         onActivated: (index) => Chiaki.settings.fpsLocalPS4 = (index + 1) * 30
+                         visible: selectedConsole == SettingsDialog.Console.PS4
+                         KeyNavigation.up: resolutionLocalPS4
+@@ -1406,9 +1422,6 @@ DialogView {
+                         id: fpsRemotePS4
+                         Layout.preferredWidth: 400
+                         model: [qsTr("30 fps"), qsTr("60 fps (Default)")]
+-                        enabled: !dialog.frameGenForces30
+-                        displayText: dialog.frameGenForces30 ? qsTr("30 fps (Frame Generation → 60)") : currentText
+-                        currentIndex: dialog.frameGenForces30 ? 0 : (Chiaki.settings.fpsRemotePS4 / 30) - 1
+                         onActivated: (index) => Chiaki.settings.fpsRemotePS4 = (index + 1) * 30
+                         visible: selectedConsole == SettingsDialog.Console.PS4
+                         KeyNavigation.up: resolutionRemotePS4
+@@ -1426,9 +1439,6 @@ DialogView {
+                         id: fpsLocalPS5
+                         Layout.preferredWidth: 400
+                         model: [qsTr("30 fps"), qsTr("60 fps (Default)")]
+-                        enabled: !(dialog.frameGenForces30 && Chiaki.settings.codecLocalPS5 !== 2)
+-                        displayText: (dialog.frameGenForces30 && Chiaki.settings.codecLocalPS5 !== 2) ? qsTr("30 fps (Frame Generation → 60)") : currentText
+-                        currentIndex: (dialog.frameGenForces30 && Chiaki.settings.codecLocalPS5 !== 2) ? 0 : (Chiaki.settings.fpsLocalPS5 / 30) - 1
+                         onActivated: (index) => Chiaki.settings.fpsLocalPS5 = (index + 1) * 30
+                         visible: selectedConsole == SettingsDialog.Console.PS5
+                         KeyNavigation.up: resolutionLocalPS5
+@@ -1446,9 +1456,6 @@ DialogView {
+                         id: fpsRemotePS5
+                         Layout.preferredWidth: 400
+                         model: [qsTr("30 fps"), qsTr("60 fps (Default)")]
+-                        enabled: !((dialog.frameGenForces30 && Chiaki.settings.codecRemotePS5 !== 2) && Chiaki.settings.codecLocalPS5 !== 2)
+-                        displayText: ((dialog.frameGenForces30 && Chiaki.settings.codecRemotePS5 !== 2) && Chiaki.settings.codecLocalPS5 !== 2) ? qsTr("30 fps (Frame Generation → 60)") : currentText
+-                        currentIndex: ((dialog.frameGenForces30 && Chiaki.settings.codecRemotePS5 !== 2) && Chiaki.settings.codecLocalPS5 !== 2) ? 0 : (Chiaki.settings.fpsRemotePS5 / 30) - 1
+                         onActivated: (index) => Chiaki.settings.fpsRemotePS5 = (index + 1) * 30
+                         visible: selectedConsole == SettingsDialog.Console.PS5
+                         KeyNavigation.up: resolutionRemotePS5
+diff --git a/gui/src/qmlbackend.cpp b/gui/src/qmlbackend.cpp
+index 0ad691f2..24eec83b 100644
+--- a/gui/src/qmlbackend.cpp
++++ b/gui/src/qmlbackend.cpp
+@@ -970,15 +970,6 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
+     }
+ 
+     session_info = connect_info;
+-    // Frame generation turns 30 fps into 60: ask the console for 30 fps so a
+-    // 60 fps setting does not clash with it (the stored setting is unchanged;
+-    // the bitrate stays, so each frame gets more bits).
+-    if (window->frameGenAvailable() && !chiaki_codec_is_hdr(session_info.video_profile.codec)
+-        && session_info.video_profile.max_fps > 30) {
+-        qCInfo(chiakiGui) << "Frame generation on: requesting 30 fps instead of"
+-                          << session_info.video_profile.max_fps;
+-        session_info.video_profile.max_fps = 30;
+-    }
+     window->setStreamMaxFPS(session_info.video_profile.max_fps);
+     disable_zero_copy = !settings->GetUseZeroCopy();
+     {
+diff --git a/gui/src/qmlmainwindow.cpp b/gui/src/qmlmainwindow.cpp
+index f0f7d358..c7cbe8c4 100644
+--- a/gui/src/qmlmainwindow.cpp
++++ b/gui/src/qmlmainwindow.cpp
+@@ -179,7 +179,8 @@ public:
+         droppedFramesRow = makeRow(tr("dropped frames"), QColor(QStringLiteral("#ef9a9a")), titleFont, valueFont, droppedFramesValue);
+         lostFramesRow = makeRow(tr("lost frames"), QColor(QStringLiteral("#ef9a9a")), titleFont, valueFont, lostFramesValue);
+         fgFpsRow = makeRow(tr("scheduled fps"), QColor(QStringLiteral("#a5d6a7")), titleFont, valueFont, fgFpsValue);
+-        fgGeneratedRow = makeRow(tr("generated frames"), QColor(QStringLiteral("#a5d6a7")), titleFont, valueFont, fgGeneratedValue);
++        hdrRow = makeRow(tr("HDR"), QColor(QStringLiteral("#90caf9")), titleFont, valueFont, hdrValue);
++        fgGeneratedRow = makeRow(tr("frame rates"), QColor(QStringLiteral("#a5d6a7")), titleFont, valueFont, fgGeneratedValue);
+ 
+         outer->addWidget(panel, 0, Qt::AlignRight | Qt::AlignVCenter);
+ 
+@@ -286,11 +287,19 @@ public:
+         const bool fg = owner && owner->frameGenAvailable();
+         fgFpsRow->setVisible(fg);
+         fgGeneratedRow->setVisible(fg);
++        hdrRow->setVisible(owner && hasSession);
++        if (owner)
++            hdrValue->setText(owner->streamHdrInput()
++                ? (owner->streamHdrOutput() ? tr("HDR → HDR") : tr("HDR → SDR")) : tr("SDR"));
+         if (fg) {
+             fgFpsValue->setText(tr("%1 (+%2)")
+                 .arg(owner->frameGenOutputFps(), 0, 'f', 1)
+                 .arg(owner->frameGenMidFps(), 0, 'f', 1));
+-            fgGeneratedValue->setText(QString::number(owner->frameGenGeneratedFrames()));
++            fgGeneratedValue->setText(tr("%1/s | input %2 | unique %3 | present %4")
++                .arg(owner->frameGenMidFps(), 0, 'f', 1)
++                .arg(owner->frameGenInputFps(), 0, 'f', 1)
++                .arg(owner->frameGenUniqueFps(), 0, 'f', 1)
++                .arg(owner->frameGenPresentedFps(), 0, 'f', 1));
+         }
+     }
+ 
+@@ -306,6 +315,8 @@ private:
+     QWidget *lostFramesRow = nullptr;
+     QWidget *fgFpsRow = nullptr;
+     QWidget *fgGeneratedRow = nullptr;
++    QWidget *hdrRow = nullptr;
++    QLabel *hdrValue = nullptr;
+     QLabel *bitrateValue = nullptr;
+     QLabel *queueDepthValue = nullptr;
+     QLabel *pendingAgeValue = nullptr;
+@@ -2223,6 +2234,41 @@ static void placebo_log_cb(void *user, pl_log_level level, const char *msg)
+     }
+ }
+ 
++static bool sameDirectVideoFrame(const AVFrame *a, const AVFrame *b)
++{
++    if (!a || a->format != b->format || a->width != b->width || a->height != b->height
++        || a->color_range != b->color_range || a->color_trc != b->color_trc
++        || a->colorspace != b->colorspace || a->color_primaries != b->color_primaries
++        || a->chroma_location != b->chroma_location
++        || a->crop_top != b->crop_top || a->crop_bottom != b->crop_bottom
++        || a->crop_left != b->crop_left || a->crop_right != b->crop_right
++        || a->nb_side_data != b->nb_side_data)
++        return false;
++    for (int i = 0; i < a->nb_side_data; ++i) {
++        const auto *left = a->side_data[i], *right = b->side_data[i];
++        if (left->type != right->type || left->size != right->size
++            || std::memcmp(left->data, right->data, left->size))
++            return false;
++    }
++    const auto format = static_cast<AVPixelFormat>(b->format);
++    const int luma_bytes = av_image_get_linesize(format, b->width, 0);
++    if (luma_bytes <= 0)
++        return false;
++    for (int y = 0; y < b->height; y += 29)
++        for (int x = 0; x < luma_bytes; x += 43)
++            if (a->data[0][y * a->linesize[0] + x] != b->data[0][y * b->linesize[0] + x])
++                return false;
++    for (int plane = 0; plane < 2; ++plane) {
++        const int bytes = av_image_get_linesize(format, b->width, plane);
++        const int rows = plane == 0 ? b->height : (b->height + 1) / 2;
++        for (int row = 0; row < rows; ++row)
++            if (std::memcmp(a->data[plane] + row * a->linesize[plane],
++                            b->data[plane] + row * b->linesize[plane], bytes))
++                return false;
++    }
++    return true;
++}
++
+ static bool map_frame(pl_gpu gpu, pl_tex *tex,
+                       const struct pl_source_frame *src,
+                       struct pl_frame *out_frame)
+@@ -2595,6 +2641,7 @@ QmlMainWindow::~QmlMainWindow()
+     }
+ 
+     drainRenderThread();
++    av_frame_free(&fg_previous_input);
+ 
+     if (buffered_pace_thread) {
+         buffered_pace_thread->stopThread();
+@@ -3475,9 +3522,9 @@ void QmlMainWindow::presentFrame(ChiakiFfmpegFrame frame, int32_t frames_lost, q
+ }
+ 
+ #ifdef CHIAKI_SONOMA_BUILD
+-void QmlMainWindow::startOfflineFrameProbe(int width, int height, int seconds)
++void QmlMainWindow::startOfflineFrameProbe(int width, int height, int seconds, int sourceFps)
+ {
+-    setStreamMaxFPS(30);
++    setStreamMaxFPS(sourceFps);
+     setVideoPreset(VideoPreset::Fast);
+     noteLoadingTransitionComplete();
+     stream_session_active.storeRelease(1);
+@@ -3487,7 +3534,7 @@ void QmlMainWindow::startOfflineFrameProbe(int width, int height, int seconds)
+     QElapsedTimer clock;
+     clock.start();
+     connect(timer, &QTimer::timeout, this,
+-        [this, timer, clock, width, height, seconds, index = qint64{0}, sent = 0]() mutable {
++        [this, timer, clock, width, height, seconds, sourceFps, index = qint64{0}, sent = 0]() mutable {
+             constexpr qint64 second_ns = 1000000000;
+             const qint64 now_ns = clock.nsecsElapsed();
+             if (now_ns >= seconds * second_ns) {
+@@ -3538,14 +3585,14 @@ void QmlMainWindow::startOfflineFrameProbe(int width, int height, int seconds)
+                     memset(frame->data[1] + y * frame->linesize[1], 128, width);
+                 ChiakiFfmpegFrame sample = {};
+                 sample.frame = frame;
+-                sample.pts = index / 30.0;
+-                sample.duration = 1.0 / 30.0;
++                sample.pts = index / double(sourceFps);
++                sample.duration = 1.0 / sourceFps;
+                 sample.recovered = index % 300 == 151;
+                 presentFrame(sample, sample.recovered ? 1 : 0);
+                 ++sent;
+             }
+             ++index;
+-            const qint64 next_ns = index * second_ns / 30;
++            const qint64 next_ns = index * second_ns / sourceFps;
+             const qint64 wait_ns = qMax<qint64>(0, next_ns - clock.nsecsElapsed());
+             timer->start(static_cast<int>((wait_ns + 500000) / 1000000));
+         });
+@@ -5240,6 +5287,8 @@ void QmlMainWindow::init(Settings *settings, bool exit_app_on_stream_exit)
+         if (framegen_requested) {
+             frame_interp = FrameInterpolator::create(placebo_log, placebo_vulkan, settings->GetFrameGenQuality());
+             fg_low_latency = settings->GetFrameGenLowLatency();
++            fg_target_fps = settings->GetFrameGenTarget();
++            fg_source_override = settings->GetFrameGenSource();
+             fg_buffer_us = fg_low_latency ? 0 : settings->GetFrameGenBufferMs() * 1000;
+             fg_compute_budget_us = FrameGenDeadline::defaultComputeBudget;
+             qCInfo(chiakiGui) << "Frame generation" << (frame_interp ? "enabled" : "unavailable on this device");
+@@ -6637,6 +6686,17 @@ void QmlMainWindow::fgReset()
+     pl_unmap_avframe(gpu, &fg_pending_real);
+     fg_pending_real = {};
+     fg_has_pending_real = false;
++    fg_outputs = fg_output_index = fg_fourx_cooldown = 0;
++    fg_output_step_us = 0;
++    fg_native60_cooldown = fg_native60_overruns = 0;
++    av_frame_free(&fg_previous_input);
++    fg_source_rate.reset(stream_configured_frame_interval_ms < 21.0 ? 60 : 30);
++    fg_input_fps.store(0.0);
++    fg_unique_fps.store(0.0);
++    fg_presented_fps.store(0.0);
++    fg_present_window_us = 0;
++    fg_present_window_count = 0;
++    fg_input_count = fg_unique_count = 0;
+     pl_unmap_avframe(gpu, &fg_shown);
+     fg_shown = {};
+     fg_showing_mid = false;
+@@ -6667,6 +6727,9 @@ void QmlMainWindow::fgUpdateOverlayStats(qint64 now_us)
+     const double secs = elapsed_us / 1e6;
+     fg_output_fps.store((fg_win_mid + fg_win_real) / secs, std::memory_order_release);
+     fg_mid_fps.store(fg_win_mid / secs, std::memory_order_release);
++    fg_input_fps.store(fg_input_count / secs);
++    fg_unique_fps.store(fg_unique_count / secs);
++    fg_input_count = fg_unique_count = 0;
+     fg_generated_total.fetch_add(fg_win_mid, std::memory_order_acq_rel);
+     fg_win_mid = fg_win_real = 0;
+     fg_win_start_us = now_us;
+@@ -6711,20 +6774,45 @@ void QmlMainWindow::fgPushFrame(const struct pl_frame &frame, qint64 now_us, qin
+     fg_queue_peak = std::max(fg_queue_peak, fg_queue.size());
+ }
+ 
+-bool QmlMainWindow::fgProcessDue(qint64 now_us)
++bool QmlMainWindow::fgProcessDue(qint64 now_us, bool displayFourX)
+ {
+     // With VSync (FIFO) every present holds the screen for a full refresh, so
+     // two images in one render would hide the first: advance one image per
+     // render and come back right away for the next one.
+-    const bool one_per_render = present_vsync_enabled || fg_low_latency;
++    const bool one_per_render = present_vsync_enabled || fg_low_latency || fg_target_fps == 120;
+     bool advanced = false;
+     constexpr qint64 slack_us = 1000; // timers fire up to ~1 ms early/late
+-    const qint64 half_us = static_cast<qint64>(qBound(4.0, fg_interval_ms * 0.5, 30.0) * 1000.0);
++    const int source_fps = fg_source_override ? fg_source_override : fg_source_rate.rate();
++    const qint64 half_us = 500000 / source_fps;
+     for (;;) {
+         if (fg_has_pending_real) {
+-            if (!FrameGenDeadline::realIsDue(now_us, fg_real_due_us, slack_us,
+-                                             fg_low_latency && !fg_queue.empty()))
++            const bool newer = !fg_queue.empty() && (fg_low_latency || fg_outputs == 3);
++            if (!FrameGenDeadline::realIsDue(now_us, fg_real_due_us, slack_us, newer)) {
++                const int next_index = fg_output_index + 1;
++                if (next_index >= fg_outputs)
++                    break;
++                const qint64 slot_due = fg_real_due_us - (fg_outputs - next_index) * fg_output_step_us;
++                if (now_us + slack_us < slot_due)
++                    break;
++                // Advance at most once per display slot and discard missed phases.
++                const qint64 late_slots = qMax<qint64>(0, (now_us - slot_due) / fg_output_step_us);
++                fg_output_index = qMin(fg_outputs - 1, next_index + static_cast<int>(late_slots));
++                fg_deadline_skips += fg_output_index - next_index;
++                if (late_slots && fg_outputs == 3)
++                    fg_fourx_cooldown = 45;
++                fg_shown_due_us = fg_real_due_us - (fg_outputs - fg_output_index) * fg_output_step_us;
++                meas_new_image = true;
++                fg_stat_mid++;
++                fg_win_mid++;
++                advanced = true;
+                 break;
++            }
++            const int missed = fg_outputs - fg_output_index - 1;
++            if (missed > 0) {
++                fg_deadline_skips += missed;
++                if (fg_outputs == 3)
++                    fg_fourx_cooldown = 45;
++            }
+             pl_unmap_avframe(placeboGpu(), &fg_shown);
+             fg_shown = fg_pending_real;
+             fg_shown_pts = fg_pending_real_pts;
+@@ -6754,27 +6842,66 @@ bool QmlMainWindow::fgProcessDue(qint64 now_us)
+             fg_stat_late++;
+         const struct pl_frame *a = fg_shown.num_planes > 0 ? &fg_shown : nullptr;
+         const bool drain = fg_drain && a;
+-        const double stream_ms = stream_configured_frame_interval_ms > 0.0
+-            ? stream_configured_frame_interval_ms : 33.333;
++        const double stream_ms = 1000.0 / source_fps;
+         const double pts_delta_ms = (next.pts - fg_shown_pts) * 1000.0;
+         const bool discontinuity = next.recovered || (a &&
+             (!std::isfinite(pts_delta_ms) || pts_delta_ms <= 0.0 || pts_delta_ms > stream_ms * 1.65));
+         // Re-prime luma with the incoming real frame after recovery, a PTS gap,
+         // or a FIFO drain. There is no usable midpoint for the skipped slot.
+         const qint64 decision_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
+-        const qint64 real_due_us = fg_low_latency
+-            ? FrameGenDeadline::realDue(next.in_us, static_cast<qint64>(stream_ms * 1000.0))
+-            : qMax(next.due_us, now_us) + half_us;
+-        const bool late_before_compute = fg_low_latency && a && !drain && !discontinuity
+-            && !FrameGenDeadline::canStart(decision_us, real_due_us, fg_compute_budget_us);
++        const qint64 phase_step_us = 1000000 / fg_target_fps;
++        const qint64 anchor_us = (fg_low_latency || fg_target_fps == 120)
++            ? next.in_us + fg_buffer_us : qMax(next.due_us, now_us);
++        const bool cooling = fg_fourx_cooldown > 0;
++        if (cooling)
++            --fg_fourx_cooldown;
++        const bool protect_native60 = source_fps == 60 && fg_native60_cooldown > 0;
++        if (protect_native60)
++            --fg_native60_cooldown;
++        const int display_target = fg_target_fps == 120 && (!displayFourX || protect_native60)
++            ? 60 : fg_target_fps;
++        if (protect_native60 && fg_target_fps == 120)
++            ++fg_native60_fallbacks;
++        int count = FrameGenSourceRate::generated(source_fps, display_target, !cooling);
++        if (count == 3 && decision_us > anchor_us + phase_step_us / 2) {
++            count = 1;
++            fg_fourx_cooldown = 45;
++        }
++        if (source_fps == 30 && fg_target_fps == 120 && count == 1)
++            ++fg_p4_fallbacks;
++        // When four phases are not sustainable, a 30 FPS pair uses the 60 FPS spacing.
++        qint64 step_us = count == 3 ? phase_step_us : half_us;
++        qint64 real_due_us = anchor_us + qMax(1, count) * step_us;
++        const bool require_deadline = fg_low_latency || fg_target_fps == 120;
++        const qint64 compute_budget = qMin(fg_compute_budget_us, half_us - 3000);
++        const bool late_before_compute = require_deadline && count > 0 && a && !drain && !discontinuity
++            && !FrameGenDeadline::canStart(decision_us, real_due_us, compute_budget);
+         const struct pl_frame *previous = drain || discontinuity || late_before_compute ? nullptr : a;
+-        const bool midpoint = frame_interp && frame_interp->interpolate(previous, &next.frame);
+-        const bool late_after_compute = fg_low_latency && midpoint
+-            && !FrameGenDeadline::canSubmit(static_cast<qint64>(chiaki_time_now_monotonic_us()), real_due_us);
++        bool midpoint = false;
++        if (count > 0 && frame_interp)
++            midpoint = frame_interp->interpolate(previous, &next.frame, count);
++        else if (frame_interp)
++            frame_interp->reset();
++        const int outputs = midpoint ? frame_interp->generatedCount() : 0;
++        if (count == 3 && outputs == 1) {
++            step_us = half_us;
++            real_due_us = anchor_us + step_us;
++            fg_fourx_cooldown = 45;
++            ++fg_p4_fallbacks;
++        }
++        const qint64 after_compute = static_cast<qint64>(chiaki_time_now_monotonic_us());
++        const bool late_after_compute = require_deadline && midpoint
++            && !FrameGenDeadline::canSubmit(after_compute, real_due_us);
+         if (late_before_compute || late_after_compute)
+-            ++fg_deadline_skips;
++            fg_deadline_skips += qMax(1, count);
+         if (midpoint && !late_after_compute) {
+-            fg_shown_due_us = next.due_us;
++            fg_outputs = outputs;
++            fg_output_step_us = step_us;
++            fg_output_index = qBound(0, static_cast<int>((after_compute - anchor_us) / step_us), outputs - 1);
++            fg_deadline_skips += fg_output_index;
++            if (fg_output_index > 0 && outputs == 3)
++                fg_fourx_cooldown = 45;
++            fg_shown_due_us = anchor_us + fg_output_index * step_us;
+             fg_pending_real = next.frame;
+             fg_pending_real_in_us = next.in_us;
+             fg_pending_real_pts = next.pts;
+@@ -6810,7 +6937,7 @@ bool QmlMainWindow::fgProcessDue(qint64 now_us)
+     // Arm the next wake-up.
+     qint64 next_due = 0;
+     if (fg_has_pending_real)
+-        next_due = fg_real_due_us;
++        next_due = fg_real_due_us - qMax(0, fg_outputs - fg_output_index - 1) * fg_output_step_us;
+     else if (!fg_queue.empty())
+         next_due = fg_queue.front().due_us;
+     // (A due frame held back by one_per_render needs a fresh wake-up even if
+@@ -6845,7 +6972,7 @@ void QmlMainWindow::measPresented(qint64 present_us, bool deferred)
+     if (meas_new_image && frame_interp && present_vsync_enabled && fg_shown_due_us > 0 && present_us > fg_shown_due_us) {
+         // Normal lag (render + GPU + wait for vblank) is under a refresh; a
+         // full FIFO adds one more. Drain one slot when it stays above ~1.1.
+-        const double slot_us = (stream_configured_frame_interval_ms > 0.0 ? stream_configured_frame_interval_ms : 33.333) * 500.0;
++        const double slot_us = fg_output_step_us > 0 ? fg_output_step_us : 1000000.0 / fg_target_fps;
+         const double lag_us = qMin<double>(present_us - fg_shown_due_us, 100000.0);
+         fg_lag_ema_us = fg_lag_ema_us * 0.9 + lag_us * 0.1;
+         if (!fg_drain && fg_lag_ema_us > slot_us * 1.1) {
+@@ -6854,7 +6981,29 @@ void QmlMainWindow::measPresented(qint64 present_us, bool deferred)
+         }
+     }
+     if (meas_new_image) {
++        const int effective_source = fg_source_override ? fg_source_override : fg_source_rate.rate();
++        if (effective_source == 60 && fg_target_fps == 120 && fg_showing_mid && fg_has_pending_real) {
++            // Use observed submission delay as a feedback signal. Repeated
++            // overruns temporarily restore native 60 FPS before retrying.
++            const bool overrun = present_us + FrameGenDeadline::renderReserve >= fg_real_due_us;
++            fg_native60_overruns = overrun ? fg_native60_overruns + 1 : 0;
++            if (fg_native60_overruns >= 4) {
++                fg_native60_cooldown = 45;
++                fg_native60_overruns = 0;
++            }
++        }
+         meas_new_image = false;
++        if (meas_last_image_us > 0 && present_us > meas_last_image_us) {
++            if (!fg_present_window_us)
++                fg_present_window_us = meas_last_image_us;
++            ++fg_present_window_count;
++            const auto duration = present_us - fg_present_window_us;
++            if (duration >= 1000000) {
++                fg_presented_fps.store(fg_present_window_count * 1e6 / duration);
++                fg_present_window_us = present_us;
++                fg_present_window_count = 0;
++            }
++        }
+         if (meas_last_image_us > 0 && present_us > meas_last_image_us && meas_gap_ms.size() < 4096)
+             meas_gap_ms.push_back((present_us - meas_last_image_us) / 1000.0f);
+         meas_last_image_us = present_us;
+@@ -6886,7 +7035,8 @@ void QmlMainWindow::measPresented(qint64 present_us, bool deferred)
+     // (a missed 60 fps slot with FG on, a missed 30 fps frame with FG off).
+     // A stall: no new image for >= 250 ms (stream stopped / recovering).
+     const double stream_ms = stream_configured_frame_interval_ms > 0.0 ? stream_configured_frame_interval_ms : 33.333;
+-    const double expected_ms = frame_interp ? stream_ms * 0.5 : stream_ms;
++    const double expected_ms = frame_interp
++        ? 1000.0 / qMax(fg_source_rate.rate(), fg_target_fps) : stream_ms;
+     // lost: display slots that showed no new image (a 50 ms gap at 60 fps
+     // = 2 lost), stalls left out so they do not swamp the count.
+     int hitches = 0, stalls = 0, lost = 0;
+@@ -6909,6 +7059,11 @@ void QmlMainWindow::measPresented(qint64 present_us, bool deferred)
+              << " img_gap_max_ms=" << gap_max << " hitches=" << hitches << " stalls=" << stalls
+              << " lost=" << lost << " slot_ms=" << expected_ms
+              << " new_image_submit_fps=" << meas_gap_ms.size() / elapsed_s
++             << " target_fps=" << fg_target_fps << " source_cadence=" << (fg_source_override ? fg_source_override : fg_source_rate.rate())
++             << " input_fps=" << fg_input_fps.load() << " unique_fps=" << fg_unique_fps.load()
++             << " duplicates=" << fg_duplicates << " fourx_fallbacks=" << fg_p4_fallbacks
++             << " native60_fallbacks=" << fg_native60_fallbacks
++             << " hdr_source=" << fg_hdr_input.load() << " hdr_swapchain=" << fg_hdr_output.load()
+              << " queue_peak=" << fg_queue_peak << " deadline_skips=" << fg_deadline_skips
+              << " low_latency=" << fg_low_latency << " presents=" << meas_presents << " presents_skipped=" << fg_presents_skipped;
+         if (meas_deferred)
+@@ -6938,7 +7093,7 @@ void QmlMainWindow::measPresented(qint64 present_us, bool deferred)
+     meas_deferred = 0;
+     meas_presents = 0;
+     fg_queue_peak = fg_queue.size();
+-    fg_deadline_skips = 0;
++    fg_deadline_skips = fg_duplicates = fg_p4_fallbacks = fg_native60_fallbacks = 0;
+     fg_presents_skipped = 0;
+ }
+ 
+@@ -7323,53 +7478,78 @@ void QmlMainWindow::render()
+         bool fg_advanced = false;
+         if (incoming) {
+             // Frame generation for zero-copy Vulkan frames, and for software
+-            // SDR NV12 frames (macOS: VideoToolbox frames transferred to
++            // SDR NV12 and HDR10 P010 frames (macOS: VideoToolbox frames transferred to
+             // memory). Software frames go to their own texture set from
+             // fg_sw_tex instead of the shared placebo_tex, so they can be queued.
+             const bool is_hdr = incoming->color_trc == AVCOL_TRC_SMPTE2084
+                 || incoming->color_trc == AVCOL_TRC_ARIB_STD_B67;
++            const bool hdr10 = incoming->format == AV_PIX_FMT_P010LE
++                && incoming->color_trc == AVCOL_TRC_SMPTE2084
++                && incoming->color_primaries == AVCOL_PRI_BT2020
++                && incoming->colorspace == AVCOL_SPC_BT2020_NCL;
++            if (fg_hdr_input.exchange(is_hdr) != is_hdr)
++                emit frameGenStatsChanged();
+             const bool fg_vulkan = frame_interp && !is_hdr && incoming->format == AV_PIX_FMT_VULKAN;
+-            const bool fg_sw = frame_interp && !is_hdr && !incoming->hw_frames_ctx
+-                && incoming->format == AV_PIX_FMT_NV12;
++            const bool fg_sw = frame_interp && !incoming->hw_frames_ctx &&
++                ((!is_hdr && incoming->format == AV_PIX_FMT_NV12) || hdr10);
+             const bool fg_frame = fg_vulkan || fg_sw;
+-            if (!fg_frame && (fg_shown.num_planes > 0 || !fg_queue.empty() || fg_has_pending_real))
+-                fgReset();
+-            struct pl_frame mapped = {};
+-            pl_avframe_params avparams = {};
+-            avparams.frame = incoming;
+-            if (fg_sw) {
+-                avparams.tex = fg_sw_tex[fg_sw_slot].data();
+-                fg_sw_slot = (fg_sw_slot + 1) % kFgSwSlots;
+-            } else {
+-                avparams.tex = placebo_tex.data();
+-            }
+-            if (!fg_frame) {
+-                pl_unmap_avframe(placeboGpu(), &direct_frame);
+-                direct_frame = {};
++            if (fg_frame) {
++                ++fg_input_count;
++                if (fg_sw && !incoming_recovered && sameDirectVideoFrame(fg_previous_input, incoming)) {
++                    ++fg_duplicates;
++                    av_frame_free(&incoming);
++                } else {
++                    av_frame_free(&fg_previous_input);
++                    if (fg_sw)
++                        fg_previous_input = av_frame_clone(incoming);
++                    ++fg_unique_count;
++                    fg_source_rate.uniqueFrame(incoming_pts);
++                }
+             }
+-            if (!pl_map_avframe_ex(placeboGpu(), &mapped, &avparams)) {
+-                qCWarning(chiakiGui) << "Failed to map direct video frame";
+-                pl_unmap_avframe(placeboGpu(), &mapped);
+-                if (fg_frame)
++            if (incoming) {
++                if (!fg_frame && (fg_shown.num_planes > 0 || !fg_queue.empty() || fg_has_pending_real))
+                     fgReset();
+-                if (backend && backend->zeroCopy())
+-                    backend->disableZeroCopy();
+-            } else if (fg_frame) {
+-                pl_unmap_avframe(placeboGpu(), &direct_frame);
+-                direct_frame = {};
+-                fgPushFrame(mapped, static_cast<qint64>(chiaki_time_now_monotonic_us()),
+-                            incoming_in_us, incoming_pts, incoming_recovered);
+-            } else {
+-                direct_frame = mapped;
+-                meas_new_in_us = incoming_in_us;
+-                meas_new_image = true;
++                struct pl_frame mapped = {};
++                pl_avframe_params avparams = {};
++                avparams.frame = incoming;
++                if (fg_sw) {
++                    avparams.tex = fg_sw_tex[fg_sw_slot].data();
++                    fg_sw_slot = (fg_sw_slot + 1) % kFgSwSlots;
++                } else {
++                    avparams.tex = placebo_tex.data();
++                }
++                if (!fg_frame) {
++                    pl_unmap_avframe(placeboGpu(), &direct_frame);
++                    direct_frame = {};
++                }
++                if (!pl_map_avframe_ex(placeboGpu(), &mapped, &avparams)) {
++                    qCWarning(chiakiGui) << "Failed to map direct video frame";
++                    pl_unmap_avframe(placeboGpu(), &mapped);
++                    if (fg_frame)
++                        fgReset();
++                    if (backend && backend->zeroCopy())
++                        backend->disableZeroCopy();
++                } else if (fg_frame && (!is_hdr || FrameInterpolator::supportsHdr(mapped))) {
++                    pl_unmap_avframe(placeboGpu(), &direct_frame);
++                    direct_frame = {};
++                    fgPushFrame(mapped, static_cast<qint64>(chiaki_time_now_monotonic_us()),
++                                incoming_in_us, incoming_pts, incoming_recovered);
++                } else {
++                    if (fg_frame) {
++                        fgReset();
++                        pl_unmap_avframe(placeboGpu(), &direct_frame);
++                    }
++                    direct_frame = mapped;
++                    meas_new_in_us = incoming_in_us;
++                    meas_new_image = true;
++                }
++                av_frame_free(&incoming);
+             }
+-            av_frame_free(&incoming);
+         }
+         if (frame_interp && (fg_shown.num_planes > 0 || !fg_queue.empty() || fg_has_pending_real)) {
+             fg_active = true;
+             const qint64 now_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
+-            fg_advanced = fgProcessDue(now_us);
++            fg_advanced = fgProcessDue(now_us, refresh_rate >= 110.0);
+             fgLogStats(now_us);
+         }
+         // With VSync (FIFO) a present that brings no new image still takes a
+@@ -7386,7 +7566,7 @@ void QmlMainWindow::render()
+             }
+         }
+         direct_render_frame = !fg_active ? direct_frame
+-            : (fg_showing_mid ? *frame_interp->midFrame() : fg_shown);
++            : (fg_showing_mid ? *frame_interp->midFrame(fg_output_index) : fg_shown);
+         frame_mix = {};
+         frame_mix.num_frames = direct_render_frame.num_planes > 0 ? 1 : 0;
+         frame_mix.frames = direct_frames;
+@@ -7534,6 +7714,14 @@ void QmlMainWindow::render()
+         }
+     }
+ 
++    if (frame_mix.num_frames > 0) {
++        const pl_color_space &source_color = frame_mix.frames[0]->color;
++        const bool source_is_hdr = pl_color_transfer_is_hdr(source_color.transfer);
++        if (!target_trc && !target_prim && source_is_hdr != fg_hdr_output.load()) {
++            QMutexLocker locker(&placebo_swapchain_mutex);
++            pl_swapchain_colorspace_hint(placebo_swapchain, &source_color);
++        }
++    }
+     const qint64 start_frame_begin_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
+     const int queue_depth_before_start = snapshotQueueDepth();
+     const bool start_frame_backlogged = pending_frame_waiting;
+@@ -7935,6 +8123,14 @@ void QmlMainWindow::render()
+ 
+     struct pl_frame target_frame = {};
+     pl_frame_from_swapchain(&target_frame, &sw_frame);
++    const bool swapchain_hdr = pl_color_space_is_hdr(&sw_frame.color_space);
++    const bool old_swapchain_hdr = fg_hdr_output.exchange(swapchain_hdr);
++    if (old_swapchain_hdr != swapchain_hdr) {
++        emit frameGenStatsChanged();
++        qCInfo(chiakiGui) << "[hdr] swapchain_hdr=" << swapchain_hdr
++                          << "transfer=" << sw_frame.color_space.transfer
++                          << "primaries=" << sw_frame.color_space.primaries;
++    }
+     if (target_frame.num_planes <= 0) {
+         qCWarning(chiakiGui) << "Swapchain frame contains no planes, skipping render";
+         close_started_frame(false);
+diff --git a/gui/src/qmlsettings.cpp b/gui/src/qmlsettings.cpp
+index 8fdc8247..04e97954 100644
+--- a/gui/src/qmlsettings.cpp
++++ b/gui/src/qmlsettings.cpp
+@@ -989,6 +989,34 @@ void QmlSettings::setDirectFrameMapping(bool enabled)
+     emit directFrameMappingChanged();
+ }
+ 
++int QmlSettings::frameGenTarget() const
++{
++    return settings->GetFrameGenEnabled() ? settings->GetFrameGenTarget() : 0;
++}
++
++void QmlSettings::setFrameGenTarget(int fps)
++{
++    if ((fps != 0 && fps != 60 && fps != 120) || fps == frameGenTarget())
++        return;
++    settings->SetFrameGenEnabled(fps != 0);
++    if (fps)
++        settings->SetFrameGenTarget(fps);
++    emit frameGenEnabledChanged();
++}
++
++int QmlSettings::frameGenSource() const
++{
++    return settings->GetFrameGenSource();
++}
++
++void QmlSettings::setFrameGenSource(int fps)
++{
++    if ((fps != 0 && fps != 30 && fps != 60) || fps == frameGenSource())
++        return;
++    settings->SetFrameGenSource(fps);
++    emit frameGenSourceChanged();
++}
++
+ bool QmlSettings::frameGenEnabled() const
+ {
+     return settings->GetFrameGenEnabled();
+@@ -2023,6 +2051,7 @@ void QmlSettings::refreshAllPlaceboKeys()
+ {
+     emit directFrameMappingChanged();
+     emit frameGenEnabledChanged();
++    emit frameGenSourceChanged();
+     emit frameGenLowLatencyChanged();
+     emit frameGenBufferMsChanged();
+     emit frameGenQualityChanged();
+-- 
+2.39.3 (Apple Git-146)
+

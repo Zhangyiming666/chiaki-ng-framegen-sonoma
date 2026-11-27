@@ -8,7 +8,7 @@ local_prefix="$root/dependencies/sonoma"
 headers="$root/dependencies/libplacebo/3rdparty/Vulkan-Headers/include"
 qt="$root/dependencies/qt-sonoma"
 sdk="$(xcrun --sdk macosx --show-sdk-path)"
-client_build="${CHIAKI_CLIENT_BUILD:-build/p25-client}"
+client_build="${CHIAKI_CLIENT_BUILD:-build/hdr120-client}"
 placebo_build="$root/build/placebo"
 if [[ -f "$placebo_build/build.ninja" ]] &&
    ! /usr/bin/grep -Fq "$root/dependencies/libplacebo" "$placebo_build/build.ninja"; then

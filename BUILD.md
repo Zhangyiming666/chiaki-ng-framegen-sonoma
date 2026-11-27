@@ -34,3 +34,7 @@ scripts/audit-app.py dist/Chiaki-ng-FrameGen-Sonoma.app --arm64-only
 此分支默认写入 `build/p25-client` 和 `releases/p25/dist`。原 `dist/` 是用户实测的 P2 稳定版，另有 `releases/p2-stable/dist/` 封存副本。在迁移后的本机工作区，Vulkan Qt 与已安装依赖可复用，libplacebo 用当前路径重新配置。首次构建可用 `CHIAKI_MINIUPNPC_SOURCE` 指向已按源码 SHA-256 验证的本地 miniupnp 源码目录，以替代联网获取。
 
 用 `scripts/test-stage2-hdr-decode.sh` 执行无窗口 HDR10 解码与 GPU 映射测试。候选应用的手动呈现探针另支持 `--offline-low-latency`、`--offline-vsync on|off`、`--offline-buffer-ms`。实际驾驶对照与指标定义见 `PHASE2_PERFORMANCE.md`。
+
+## HDR 与 120 FPS 候选包
+
+本分支默认编译到 `build/hdr120-client`，输出到 `releases/hdr120/dist`。`scripts/test-offline.sh` 执行 SDR/HDR 时相、PQ 和 1080p 60→120 GPU 验证。`PHASE3_HDR120.md` 记录实机步骤。

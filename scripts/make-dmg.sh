@@ -4,7 +4,7 @@ root="$(cd "$(dirname "$0")/.." && pwd -P)"
 cd "$root"
 export LC_ALL=en_US.UTF-8
 product=Chiaki-ng-FrameGen-Sonoma
-dist="${CHIAKI_DIST:-releases/p25/dist}"
+dist="${CHIAKI_DIST:-releases/hdr120/dist}"
 output="$root/$dist/$product-arm64.dmg"
 app="$root/$dist/$product.app"
 stage="$(mktemp -d "$root/build/dmg-stage.XXXXXX")"

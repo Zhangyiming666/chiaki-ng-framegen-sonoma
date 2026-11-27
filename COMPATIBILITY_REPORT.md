@@ -61,3 +61,7 @@ Fork 用 libplacebo 执行 Vulkan compute。M2 Pro 走通用路径，以 Y 平�
 ## 第二阶段复核
 
 P2.5 候选包独立使用 `local.chiaki.sonoma-framegen-p25`。在迁移后的 macOS 14.3.1 工作区复用固定依赖并重新编译，161 个 Mach-O 的 arm64、最低系统和加载依赖检查全部通过。实测 HDR10 数据经 VideoToolbox、FFmpeg、MoltenVK 到 libplacebo 时仍保持 10 位、BT.2020/PQ 和静态 HDR10 元数据。显示器端 HDR 及 4× 呈现尚未验证，详情见 `PHASE2_PERFORMANCE.md`。
+
+## 第三阶段复核
+
+HDR120 候选版沿用 macOS 14.3.1 工具链与兼容性补丁。161 个 Mach-O 的 ARM64 架构、最低系统及依赖检查通过。HDR10 合成与 4× 已通过无窗口 GPU 读回。XDR 显示及实机 120 FPS 尚待验证，见 `PHASE3_HDR120.md`。
